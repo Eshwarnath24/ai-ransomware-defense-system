@@ -38,6 +38,8 @@ export default function ContainmentPanel({ latestEvent, latestContainment, lates
   const pendingCount = containment?.total_pending ?? pendingList.length;
   const vaultSnapshots =
     containment?.enforcer_stats?.vault?.total_snapshots ?? s10Evt.vault_snapshots ?? 0;
+  const vaultDir = containment?.enforcer_stats?.vault?.vault_dir;
+  const enforceDryRun = containment?.enforcer_stats?.dry_run;
 
   return (
     <div className="card card--containment">
@@ -101,10 +103,17 @@ export default function ContainmentPanel({ latestEvent, latestContainment, lates
               </div>
               <div className="containment-metric">
                 <span className="containment-metric-label">Mode</span>
-                <span className="containment-metric-value" style={{ fontSize: '0.85rem' }}>MIN-CUT</span>
+                <span className="containment-metric-value" style={{ fontSize: '0.82rem' }}>
+                  {enforceDryRun === false ? 'REAL OS' : 'MIN-CUT'}
+                </span>
               </div>
             </div>
-            <div className="empty-state" style={{ padding: '14px 0 4px' }}>
+            {vaultDir && (
+              <div style={{ fontSize: '0.66rem', color: 'var(--text-muted)', marginTop: '8px', wordBreak: 'break-all' }}>
+                Vault: <span className="mono">{vaultDir}</span>
+              </div>
+            )}
+            <div className="empty-state" style={{ padding: '10px 0 4px' }}>
               <span style={{ fontSize: '1.3rem', opacity: 0.4 }}>🛡️</span>
               <span>Armed — watching Trust &lt; 20</span>
             </div>

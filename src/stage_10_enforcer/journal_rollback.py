@@ -27,6 +27,7 @@ import json
 import logging
 import mmap
 import os
+import shutil
 import stat
 import sys
 import tempfile
@@ -399,6 +400,98 @@ class JournalVault:
 
         self._save_manifest(pid)
         logger.info("[Vault] Snapshot %s (%d bytes, sha=%s)", rp, file_size, sha[:12])
+        return entry
+
+    def snapshot_baseline(self, path: str) -> Optional[JournalEntry]:
+        """
+        Capture or refresh a clean baseline pre-image under PID 0.
+
+        Skips re-copying if size and mtime_ns are unchanged. Used to protect
+        pre-existing and user-edited SAFE files against external attacks.
+        """
+        try:
+            rp = os.path.realpath(path)
+            key = self._path_key(rp)
+            st = os.lstat(rp)
+            if stat.S_ISDIR(st.st_mode) or stat.S_ISLNK(st.st_mode):
+                return None
+
+            with self._lock:
+                existing = self._entries.get(0, {}).get(key)
+                if (
+                    existing is not None
+                    and existing.size == st.st_size
+                    and existing.mtime_ns == st.st_mtime_ns
+                ):
+                    return existing
+                if existing is not None:
+                    # Remove stale baseline entry so updated SAFE content is saved
+                    self._entries[0].pop(key, None)
+                    old_blob = os.path.join(self.vault_dir, "0", existing.blob_name)
+                    if os.path.isfile(old_blob):
+                        self._total_bytes = max(0, self._total_bytes - os.path.getsize(old_blob))
+                        try:
+                            os.unlink(old_blob)
+                        except OSError:
+                            pass
+
+            return self._snapshot_inner(rp, 0)
+        except Exception as exc:
+            logger.debug("[Vault] snapshot_baseline failed for %s: %s", path, exc)
+            return None
+
+    def bind_baseline(self, path: str, pid: int) -> Optional[JournalEntry]:
+        """
+        Bind an existing clean baseline snapshot (PID 0) to *pid* using
+        first-copy-wins semantics so *pid*'s rollback can restore clean pre-attack
+        bytes even when detection occurred post-write.
+        """
+        if pid <= 0:
+            return None
+        try:
+            rp = os.path.realpath(path)
+        except OSError:
+            rp = path
+        key = self._path_key(rp)
+
+        with self._lock:
+            pid_entries = self._entries.get(pid, {})
+            if key in pid_entries:
+                return pid_entries[key]
+
+            baseline = self._entries.get(0, {}).get(key)
+            if baseline is None:
+                return None
+
+            src_blob = os.path.join(self.vault_dir, "0", baseline.blob_name)
+            if not os.path.isfile(src_blob):
+                return None
+
+            if self._total_bytes + baseline.size > self.max_vault_bytes:
+                self.skipped_over_cap += 1
+                return None
+
+            pid_dir = os.path.join(self.vault_dir, str(pid))
+            os.makedirs(pid_dir, exist_ok=True)
+            dst_blob = os.path.join(pid_dir, baseline.blob_name)
+            shutil.copy2(src_blob, dst_blob)
+
+            entry = JournalEntry(
+                pid=pid,
+                original_path=baseline.original_path,
+                blob_name=baseline.blob_name,
+                sha256=baseline.sha256,
+                size=baseline.size,
+                mode=baseline.mode,
+                mtime_ns=baseline.mtime_ns,
+                ts=time.time(),
+            )
+            self._entries.setdefault(pid, {})[key] = entry
+            self._total_bytes += baseline.size
+            self.total_snapshots += 1
+
+        self._save_manifest(pid)
+        logger.info("[Vault] Bound clean baseline for %s -> PID=%d", rp, pid)
         return entry
 
     # ------------------------------------------------------------------

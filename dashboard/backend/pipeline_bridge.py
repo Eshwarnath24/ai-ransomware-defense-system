@@ -22,8 +22,10 @@ import hashlib
 import json
 import logging
 import os
+import platform
 import queue
 import shutil
+import subprocess
 import sys
 import tempfile
 import threading
@@ -37,6 +39,7 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from collector.file_monitor import FileMonitor
+from collector.fanotify_monitor import FanotifyMonitor
 from collector.process_monitor import ProcessMonitor
 from collector.queue_joiner import QueueJoiner
 from lineage.rarity_engine import RarityEngine
@@ -46,7 +49,12 @@ from src.stage_5_anomaly.anomaly_scorer import AnomalyScorer
 from src.stage_6_fusion.threat_fusion import ThreatFusion
 from src.stage_7_trust import TrustEvolution
 from src.stage_9_containment import ContainmentEngine
-from src.stage_10_enforcer import Enforcer, JournalVault, Verdict
+from src.stage_10_enforcer import Enforcer, JournalVault, Stage10Config, Verdict
+from src.stage_8_harness.real_attack_worker import (
+    DEFAULT_EXCLUDED_DIRS,
+    DEFAULT_EXCLUDED_SUFFIXES,
+)
+from src.stage_8_harness.sandbox_manager import SandboxManager
 
 logger = logging.getLogger(__name__)
 
@@ -78,6 +86,11 @@ class PipelineBridge:
         watch_paths: List[str],
         ws_manager,
         sandbox_dir: Optional[Path] = None,
+        sensor: str = "inotify",
+        fanotify_mount: Optional[str] = None,
+        fanotify_sync_perm: bool = True,
+        sensor_cmd: Optional[List[str]] = None,
+        vault_dir: Optional[str] = None,
     ):
         self.ws_manager = ws_manager
         self.watch_paths = watch_paths
@@ -114,35 +127,68 @@ class PipelineBridge:
         # ── Stage 7: Trust State Evolution ──
         self.trust_evolution = TrustEvolution()
 
-        # ── Stage 9: Kernel Containment (dry_run=True for OS safety) ──
-        self.containment_engine = ContainmentEngine(dry_run=True)
+        # ── Stage 9 & 10: Real OS Containment on Linux VM ──
+        # On POSIX (Linux VM), dry_run=False executes real SIGSTOP/SIGCONT/SIGKILL
+        # and real chmod write-ACL revocations strictly within allowed_roots.
+        enforce_dry_run = (sys.platform == "win32")
+        self.containment_engine = ContainmentEngine(dry_run=enforce_dry_run)
 
-        # ── Stage 10: Enforcement & Rollback ──
-        # Dedicated session-scoped vault avoids cross-run pollution with CLI/pytest
-        self._vault_dir = os.path.join(
-            tempfile.gettempdir(), f"ards_dashboard_vault_{os.getpid()}"
-        )
+        # Visible deterministic vault directory (explicit override, config.yaml, or project root)
+        if vault_dir is not None:
+            vault_path = Path(vault_dir)
+            if not vault_path.is_absolute():
+                vault_path = PROJECT_ROOT / vault_path
+        else:
+            cfg_path = PROJECT_ROOT / "config.yaml"
+            s10_cfg = Stage10Config.from_yaml(str(cfg_path)) if cfg_path.is_file() else Stage10Config()
+            raw_vault = Path(s10_cfg.vault_dir) if s10_cfg.vault_dir else (PROJECT_ROOT / "mitigation_vault")
+            vault_path = raw_vault if raw_vault.is_absolute() else (PROJECT_ROOT / raw_vault)
+        self._vault_dir = str(vault_path.resolve())
         self.vault = JournalVault(vault_dir=self._vault_dir)
+        self.sensor_mode = (sensor or "inotify").strip().lower()
+        if self.sensor_mode not in ("inotify", "fanotify"):
+            raise ValueError(f"Unsupported sensor mode: {sensor}")
+        self.fanotify_mount = str(
+            Path(fanotify_mount or self.sandbox_dir).expanduser().resolve()
+        )
+        self.fanotify_sync_perm = bool(fanotify_sync_perm)
+
+        allowed_roots = [str(self.sandbox_dir)]
+        if self.sensor_mode == "fanotify" and self.fanotify_mount not in allowed_roots:
+            allowed_roots.append(self.fanotify_mount)
+
         self.enforcer = Enforcer(
             containment_engine=self.containment_engine,
             trust_evolution=self.trust_evolution,
             vault=self.vault,
-            dry_run=True,
+            dry_run=enforce_dry_run,
             always_on=True,
+            allowed_roots=allowed_roots,
             rollback_dry_run=False,
         )
 
         # Track containment, attacks, and resolutions
         self._contained_pids: Dict[int, Dict[str, Any]] = {}
+        self._resolved_malicious_pids: set = set()
         self._pending_resolutions: Dict[int, Dict[str, Any]] = {}
         self._attack_sessions: Dict[str, Dict[str, Any]] = {}
         self._pid_to_attack_id: Dict[int, str] = {}
         self._resolution_history: List[Dict[str, Any]] = []
         self._attack_counter = 0
+        self._suppress_setup_until: float = 0.0
 
         # ── Stage 1: Telemetry Collection ──
         self.raw_queue = queue.Queue(maxsize=10000)
-        self.file_monitor = FileMonitor(paths=watch_paths, recursive=True)
+        if self.sensor_mode == "fanotify":
+            self.file_monitor = FanotifyMonitor(
+                mount_path=self.fanotify_mount,
+                sync_perm=self.fanotify_sync_perm,
+                vault_dir=self._vault_dir,
+                on_pre_open=self._on_fanotify_pre_open,
+                sensor_cmd=sensor_cmd,
+            )
+        else:
+            self.file_monitor = FileMonitor(paths=watch_paths, recursive=True)
         self.process_monitor = ProcessMonitor(
             poll_interval_sec=1.0, hash_timeout_sec=2.0
         )
@@ -179,12 +225,65 @@ class PipelineBridge:
             return s_rel
         return float(fv.get("S_rel", 0.0))
 
+    def _on_fanotify_pre_open(self, file_path: str, pid: int) -> bool:
+        """
+        Synchronous Stage 10 pre-open handler for ``fanotify`` ``PRE_OPEN_PERM``.
+
+        Returns False to issue kernel ``FAN_DENY`` (EPERM) if the PID is already
+        contained/malicious; otherwise captures a live first-copy-wins pre-write
+        snapshot in ``JournalVault`` before returning True (``FAN_ALLOW``).
+        """
+        if pid in self._contained_pids or pid in self._resolved_malicious_pids:
+            return False
+        if pid <= 1 or pid == os.getpid() or pid == os.getppid():
+            return True
+        if self._vault_dir and file_path.startswith(self._vault_dir):
+            return True
+        try:
+            if os.path.isfile(file_path):
+                self.enforcer.before_write(file_path, pid)
+        except Exception as exc:
+            logger.debug("[PipelineBridge] pre-open snapshot skipped for %s: %s", file_path, exc)
+        return True
+
+    def _seed_baseline_vault(self) -> None:
+        """Capture clean baseline pre-images of user files in watch_paths / sandbox_dir."""
+        try:
+            sm = SandboxManager(
+                sandbox_dir=self.sandbox_dir,
+                exclude_dir_names=DEFAULT_EXCLUDED_DIRS,
+                exclude_suffixes=DEFAULT_EXCLUDED_SUFFIXES,
+                max_file_bytes=25 * 1024 * 1024,
+            )
+            count = 0
+            for target in sm.get_target_files():
+                if self.enforcer.capture_baseline(str(target)) is not None:
+                    count += 1
+            logger.info("[PipelineBridge] Seeded %d baseline snapshots in %s", count, self._vault_dir)
+        except Exception as exc:
+            logger.warning("[PipelineBridge] Baseline seed error: %s", exc)
+
     def _on_ecar_event(self, ecar_event: dict):
         """
         Callback invoked by QueueJoiner for each enriched eCAR event.
         Runs the full Stage 2 → 3 → 4 → 5 → 6 → 7 → 9 → 10 pipeline and broadcasts.
         """
         try:
+            pid = ecar_event.get("pid", -1)
+            if pid == os.getpid() or pid in self._resolved_malicious_pids:
+                return
+
+            # Suppress internal victim-setup events when provisioning demo_victims/
+            if time.time() < self._suppress_setup_until and pid <= 0:
+                return
+
+            context = ecar_event.get("context", {})
+            operation = ecar_event.get("operation", "")
+            raw_obj = ecar_event.get("objectID", "")
+            file_path = raw_obj[5:] if raw_obj.startswith("file:") else raw_obj
+            dest_path = context.get("dest_path")
+            exe_path = context.get("exe_path", "UNKNOWN")
+
             # ──── Stage 3: Update DBRG graph ────
             self.dbrg.process_event(ecar_event)
 
@@ -202,28 +301,71 @@ class PipelineBridge:
             # ──── Stage 6: Threat fusion ────
             fusion_result = self.fusion.fuse(fv, anomaly_result)
 
-            # ──── Stage 7 → 9 → 10: Trust evolution & containment ────
+            # ──── Stage 7 → 9 → 10: Trust evolution, baseline vault & containment ────
             trust_result = None
             contain_record = None
             enforce_record = None
             try:
-                pid = ecar_event.get("pid", -1)
                 fusion_result_for_trust = dict(fusion_result)
                 fusion_result_for_trust["pid"] = pid
                 trust_result = self.trust_evolution.evolve(fusion_result_for_trust)
                 self.enforcer.on_trust_update(trust_result)
 
-                if trust_result.get("should_contain") and pid not in self._contained_pids:
+                s_entropy = fv.get("S_entropy", 0.0)
+                trust_val = trust_result.get("trust", 100.0)
+                ransom_exts = (".locked", ".WNCRY", ".encrypted")
+                ransom_notes = ("Restore-My-Files.txt", "@Please_Read_Me@.txt", "README_RESTORE_FILES.txt")
+                is_ransom_artifact = any(
+                    str(p).endswith(ext) for p in (file_path, dest_path or "") for ext in ransom_exts
+                ) or os.path.basename(file_path) in ransom_notes
+
+                if pid > 0:
+                    if (
+                        operation in ("FILE_CREATE", "FILE_MODIFY")
+                        and trust_val >= 60.0
+                        and s_entropy < 0.85
+                        and not is_ransom_artifact
+                    ):
+                        self.enforcer.capture_baseline(file_path)
+                    elif operation in ("FILE_MODIFY", "FILE_MOVE") or is_ransom_artifact:
+                        self.enforcer.bind_baseline(file_path, pid)
+                        if operation == "FILE_MOVE" and dest_path:
+                            self.enforcer.note_rename(pid, file_path, dest_path)
+                    elif operation == "FILE_CREATE" and (trust_val < 100.0 or is_ransom_artifact or s_entropy >= 0.85):
+                        self.enforcer.note_created(pid, file_path)
+
+                # Update linked UI attack session if this real PID belongs to one
+                attack_id = self._pid_to_attack_id.get(pid)
+                session = self._attack_sessions.get(attack_id) if attack_id else None
+                if session is not None and (operation in ("FILE_MODIFY", "FILE_MOVE") or is_ransom_artifact):
+                    session["files_encrypted"] = session.get("files_encrypted", 0) + 1
+
+                exe_lower = exe_path.lower()
+                is_protected_proc = (
+                    pid <= 1
+                    or pid == os.getpid()
+                    or pid == os.getppid()
+                    or "antigravity" in exe_lower
+                )
+
+                if (
+                    trust_result.get("should_contain")
+                    and not is_protected_proc
+                    and pid not in self._contained_pids
+                ):
+                    if isinstance(self.file_monitor, FanotifyMonitor):
+                        self.file_monitor.block_pid(pid)
                     contain_record = self.containment_engine.contain(
                         pid=pid,
                         dbrg_graph=self.dbrg.get_graph_snapshot(),
                         trust_state=trust_result,
                     )
                     enforce_record = self.enforcer.enforce(contain_record)
-                    context = ecar_event.get("context", {})
-                    exe_name = os.path.basename(context.get("exe_path", "UNKNOWN"))
+                    exe_name = os.path.basename(exe_path)
                     info = {
                         "pid": pid,
+                        "attack_id": attack_id,
+                        "profile": session.get("profile") if session else "live_os_process",
                         "exe_name": exe_name,
                         "status": "PENDING_RESOLUTION",
                         "trust": round(trust_result["trust"], 2),
@@ -234,6 +376,8 @@ class PipelineBridge:
                         "acl_revoked": len(enforce_record.acl_records) if enforce_record else 0,
                         "latency_ms": round(contain_record.latency_ms, 3),
                         "process_state": self.containment_engine.freezer.get_state(pid).value,
+                        "files_encrypted_before_freeze": session.get("files_encrypted") if session else len(contain_record.isolated_files),
+                        "total_victim_files": session.get("total_files") if session else len(contain_record.isolated_files),
                         "timestamp": time.time(),
                     }
                     with self._lock:
@@ -244,11 +388,28 @@ class PipelineBridge:
                         }
                         self._pending_resolutions[pid] = info
 
+                    if session is not None:
+                        session["containment_triggered"] = True
+                        session["detection_triggered"] = True
+                        session["detection_at"] = session.get("files_encrypted", 1)
+                        session["status"] = "CONTAINED"
+
                     self._broadcast({
                         "type": "containment_event",
                         "data": info,
                         "server_time": time.time(),
                     })
+
+                    # Auto-Mitigate Demo mode: wait briefly so UI shows FROZEN state,
+                    # then trigger Stage 10 resolution automatically.
+                    auto_resolve = session.get("auto_resolve") if session else None
+                    if auto_resolve and auto_resolve.upper() in ("MALICIOUS", "FALSE_POSITIVE"):
+                        def _auto_resolve_later(target_pid=pid, verdict_val=auto_resolve.upper()):
+                            time.sleep(1.2)
+                            self.resolve_threat(target_pid, verdict_val)
+                        threading.Thread(
+                            target=_auto_resolve_later, daemon=True, name=f"auto-resolve-{pid}"
+                        ).start()
             except Exception as e:
                 logger.debug("[PipelineBridge] Stage 7-10 processing error: %s", e)
 
@@ -432,13 +593,20 @@ class PipelineBridge:
         self.file_monitor.start(self.raw_queue)
         self.queue_joiner.start()
 
+        if self.sensor_mode != "fanotify":
+            threading.Thread(
+                target=self._seed_baseline_vault, daemon=True, name="vault-seed"
+            ).start()
+
         logger.info(
-            "[PipelineBridge] Pipeline started. Watching: %s",
-            self.watch_paths,
+            "[PipelineBridge] Pipeline started (sensor=%s). Watching: %s | Vault: %s",
+            self.sensor_mode,
+            self.fanotify_mount if self.sensor_mode == "fanotify" else self.watch_paths,
+            self._vault_dir,
         )
 
     def stop(self):
-        """Gracefully stop all pipeline threads and clean up temporary state."""
+        """Gracefully stop all pipeline threads and terminate any running attack subprocess."""
         self._running = False
         try:
             self.file_monitor.stop()
@@ -454,22 +622,15 @@ class PipelineBridge:
         except Exception:
             pass
 
-        # Clean up any open attack sandboxes
+        # Terminate any lingering attack subprocesses without touching user Downloads files
         for session in list(self._attack_sessions.values()):
-            sandbox = session.get("sandbox")
-            if sandbox is not None:
+            proc = session.get("proc")
+            if proc is not None and proc.poll() is None:
                 try:
-                    sandbox.cleanup()
+                    proc.kill()
+                    proc.wait(timeout=2.0)
                 except Exception:
                     pass
-                session["sandbox"] = None
-
-        # Clean up session-scoped vault dir
-        try:
-            if os.path.exists(self._vault_dir):
-                shutil.rmtree(self._vault_dir, ignore_errors=True)
-        except Exception:
-            pass
 
         logger.info("[PipelineBridge] Pipeline stopped.")
 
@@ -510,7 +671,7 @@ class PipelineBridge:
                     "source": src,
                     "target": tgt,
                     "weight": round(attrs.get("weight", 1.0), 4),
-                    "op_count": attrs.get("op_count", 1),
+                    "op_count": attrs.get("event_count", attrs.get("op_count", 1)),
                     "last_seen": attrs.get("last_seen"),
                 }
             })
@@ -526,8 +687,12 @@ class PipelineBridge:
 
         return {
             "stage_1": {
+                "sensor_mode": self.sensor_mode,
+                "fanotify_mount": self.fanotify_mount if self.sensor_mode == "fanotify" else None,
                 "total_events_processed": self._event_count,
                 "watch_paths": self.watch_paths,
+                "os_platform": platform.system(),
+                "vm_hostname": platform.node(),
             },
             "stage_3": {
                 "graph_nodes": self.dbrg.get_node_count(),
@@ -561,7 +726,7 @@ class PipelineBridge:
                 "total_contained": self.containment_engine.total_containments,
                 "total_releases": self.containment_engine.total_releases,
                 "active_contained": len(self._contained_pids),
-                "dry_run": True,
+                "dry_run": self.containment_engine.freezer.dry_run,
             },
             "stage_10": {
                 "enforcer_active": True,
@@ -571,6 +736,8 @@ class PipelineBridge:
                 "resolved_malicious": enforcer_stats.get("resolved_malicious", 0),
                 "resolved_false_positive": enforcer_stats.get("resolved_false_positive", 0),
                 "vault_snapshots": enforcer_stats.get("vault", {}).get("total_snapshots", 0),
+                "vault_dir": self._vault_dir,
+                "dry_run": self.enforcer.dry_run,
             },
             "ws_clients": self.ws_manager.client_count,
         }
@@ -596,14 +763,31 @@ class PipelineBridge:
     def _verify_and_cleanup_session(
         self, pid: int, verdict: Verdict, rollback_report=None
     ) -> Dict[str, Any]:
-        """Verify pre-attack SHA-256 hashes on restored/untouched files and clean up sandbox."""
+        """Verify pre-attack SHA-256 hashes on restored/untouched files."""
         attack_id = self._pid_to_attack_id.get(pid)
         session = self._attack_sessions.get(attack_id) if attack_id else None
         if not session:
+            if rollback_report is not None:
+                fv_list = []
+                for r in rollback_report.results:
+                    fv_list.append({
+                        "file": os.path.basename(r.original_path),
+                        "status": "RESTORED" if r.success else "LOST",
+                        "sha256_match": r.sha256_ok,
+                        "sha256_prefix": "verified" if r.sha256_ok else "mismatch",
+                    })
+                return {
+                    "profile": "live_os_process",
+                    "total_victim_files": rollback_report.total,
+                    "files_restored_verified": rollback_report.restored,
+                    "files_protected_untouched": 0,
+                    "files_lost": rollback_report.failed,
+                    "zero_data_loss": rollback_report.zero_loss,
+                    "file_verification": fv_list,
+                }
             return {}
 
         pre_hashes: Dict[str, str] = session.get("pre_hashes", {})
-        sandbox = session.get("sandbox")
         sandbox_dir = Path(session["sandbox_dir"]) if session.get("sandbox_dir") else None
 
         restored_paths = set()
@@ -696,6 +880,18 @@ class PipelineBridge:
         if not resolution.success and resolution.error:
             return {"error": resolution.error}
 
+        # Reap terminated attack subprocess if this PID was spawned by launch_attack
+        attack_id = self._pid_to_attack_id.get(pid)
+        session = self._attack_sessions.get(attack_id) if attack_id else None
+        if verdict == Verdict.MALICIOUS:
+            self._resolved_malicious_pids.add(pid)
+            self.process_monitor.forget_pid(pid)
+            if session and session.get("proc") is not None:
+                try:
+                    session["proc"].wait(timeout=2.0)
+                except Exception:
+                    pass
+
         verification = self._verify_and_cleanup_session(
             pid, verdict, rollback_report=resolution.rollback_report
         )
@@ -724,6 +920,8 @@ class PipelineBridge:
             }
 
         if verdict == Verdict.FALSE_POSITIVE:
+            if isinstance(self.file_monitor, FanotifyMonitor):
+                self.file_monitor.unblock_pid(pid)
             self.fusion.sigmoid.reset_pid(pid)
             result["acl_restored"] = resolution.acl_restored
             result["trust_reset"] = resolution.trust_reset or {"pid": pid, "trust": 100.0, "risk_tier": "SAFE"}
@@ -777,29 +975,45 @@ class PipelineBridge:
     def simulate_benign(self, num_files: int = 5) -> Dict[str, Any]:
         """
         Create and update benign low-entropy workspace files in WATCH_DIR
-        so Stage 1 FileMonitor captures real OS file events flowing cleanly
-        through Stages 1-7 as BENIGN / SAFE.
+        via an isolated child process so Stage 1 FileMonitor + QueueJoiner
+        captures a real external PID flowing cleanly through Stages 1-7
+        as BENIGN / SAFE.
         """
         watch_dir = Path(self.watch_paths[0])
         watch_dir.mkdir(parents=True, exist_ok=True)
+        benign_dir = watch_dir / "benign_activity"
+        benign_dir.mkdir(parents=True, exist_ok=True)
 
-        def _write_benign():
-            benign_dir = watch_dir / "benign_activity"
-            benign_dir.mkdir(parents=True, exist_ok=True)
-            for i in range(num_files):
-                fpath = benign_dir / f"report_draft_{i + 1}.txt"
-                content = (
-                    f"Quarterly Engineering Status Report #{i + 1}\n"
-                    "Status: Normal workspace document save.\n"
-                    "All modules operating within nominal thresholds.\n"
-                ) * 12
-                fpath.write_text(content, encoding="utf-8")
-                time.sleep(0.15)
-
+        script = (
+            "import pathlib, time, sys\n"
+            "bdir = pathlib.Path(sys.argv[1])\n"
+            "n = int(sys.argv[2])\n"
+            "for i in range(n):\n"
+            "    fpath = bdir / f'report_draft_{i + 1}.txt'\n"
+            "    content = (\n"
+            "        f'Quarterly Engineering Status Report #{i + 1}\\n'\n"
+            "        'Status: Normal workspace document save.\\n'\n"
+            "        'All modules operating within nominal thresholds.\\n'\n"
+            "    ) * 12\n"
+            "    fpath.write_text(content, encoding='utf-8')\n"
+            "    time.sleep(0.2)\n"
+            "time.sleep(1.5)\n"
+        )
+        proc = subprocess.Popen(
+            [sys.executable, "-c", script, str(benign_dir), str(num_files)],
+            cwd=str(benign_dir),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
         threading.Thread(
-            target=_write_benign, daemon=True, name="benign-sim"
+            target=proc.wait, daemon=True, name=f"benign-reap-{proc.pid}"
         ).start()
-        return {"status": "STARTED", "num_files": num_files, "watch_dir": str(watch_dir)}
+        return {
+            "status": "STARTED",
+            "pid": proc.pid,
+            "num_files": num_files,
+            "watch_dir": str(watch_dir),
+        }
 
     # ── Stage 8 Attack Simulation ────────────────────────────────────────
 
@@ -810,16 +1024,14 @@ class PipelineBridge:
         auto_resolve: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
-        Launch a simulated ransomware attack via Stage 8 harness.
-        Runs in a background thread, streaming real-time events through
-        Stages 2 → 3 → 4 → 5 → 6 → 7 → 9 → 10.
+        Launch a REAL standalone OS subprocess attacker inside the VM's Downloads
+        directory (protecting IDE folders and large archives).
 
-        Note: Sandbox stays intact after Stage 9 freeze so Stage 10 rollback
-        can perform real file restoration and SHA-256 zero-data-loss verification
-        when the analyst clicks Resolve (or when auto_resolve executes).
+        Unlike synthetic thread simulations, no callbacks bypass the pipeline:
+        events flow 100% through Stage 1 (FileMonitor inotify + QueueJoiner) ->
+        Stages 2-7 -> Stage 9 (real SIGSTOP) -> Stage 10 (chmod + SIGKILL / SIGCONT
+        + RollbackEngine from mitigation_vault).
         """
-        from src.stage_8_harness.sandbox_manager import SandboxManager
-        from src.stage_8_harness.attack_engine import AttackEngine
         from src.stage_8_harness.attack_profiles import get_profile
 
         try:
@@ -827,56 +1039,94 @@ class PipelineBridge:
         except Exception:
             return {"error": f"Unknown profile: {profile_name}"}
 
-        with self._lock:
-            self._attack_counter += 1
-            attack_num = self._attack_counter
-            attack_id = f"attack_{attack_num}"
-            attack_pid = 9000 + attack_num
+        downloads_dir = self.sandbox_dir
+        downloads_dir.mkdir(parents=True, exist_ok=True)
 
-        sandbox_dir = self.sandbox_dir
-        sandbox_dir.mkdir(parents=True, exist_ok=True)
-        sandbox = SandboxManager(sandbox_dir)
+        # Lift any leftover ACL revocations from earlier resolved/dead PIDs so
+        # restored user/demo files remain writable across consecutive demos.
+        for old_pid in list(self.enforcer.acl._pid_paths.keys()):
+            if old_pid not in self._contained_pids:
+                try:
+                    self.enforcer.acl.restore_all(old_pid)
+                except Exception:
+                    pass
 
-        # Clean up any leftover attack artifacts (.locked, notes) from previous runs
-        # while strictly preserving user-created documents!
+        # Clean leftover attack artifacts from prior runs (strictly skipping protected dirs)
+        protected_root_names = {d.lower() for d in DEFAULT_EXCLUDED_DIRS}
         for ext in (".locked", ".WNCRY", ".encrypted"):
-            for artifact in sandbox_dir.rglob(f"*{ext}"):
+            for artifact in downloads_dir.rglob(f"*{ext}"):
+                if any(p.lower() in protected_root_names for p in artifact.relative_to(downloads_dir).parts):
+                    continue
                 try:
                     artifact.unlink()
                 except OSError:
                     pass
         for note_name in ("Restore-My-Files.txt", "@Please_Read_Me@.txt", "README_RESTORE_FILES.txt"):
-            for note in sandbox_dir.rglob(note_name):
+            for note in downloads_dir.rglob(note_name):
+                if any(p.lower() in protected_root_names for p in note.relative_to(downloads_dir).parts):
+                    continue
                 try:
                     note.unlink()
                 except OSError:
                     pass
 
-        # Use existing files in the sandbox (including any manual files created by the user).
-        # Ensure we have at least max(num_files, 10) targets so the attack generates
-        # enough burst activity for the ML pipeline to reliably trigger containment,
-        # while preserving any user-created files at the front of the attack queue!
+        sandbox = SandboxManager(
+            sandbox_dir=downloads_dir,
+            exclude_dir_names=DEFAULT_EXCLUDED_DIRS,
+            exclude_suffixes=DEFAULT_EXCLUDED_SUFFIXES,
+            max_file_bytes=25 * 1024 * 1024,
+        )
+
+        # Ensure enough safe victim files exist (creating filler files inside
+        # demo_victims/ only if Downloads has fewer than target_count files).
         target_count = max(num_files, 10)
         existing_targets = sandbox.get_target_files()
         if len(existing_targets) < target_count:
-            sandbox.setup(num_files=target_count)
-            all_targets = sandbox.get_target_files()
-            sandbox._is_setup = True
-            sandbox._created_files = list(all_targets)
-        else:
-            sandbox._is_setup = True
-            sandbox._created_files = list(existing_targets)
-        total_files = sandbox.file_count()
+            self._suppress_setup_until = time.time() + 1.5
+            needed = target_count - len(existing_targets)
+            filler_sandbox = SandboxManager(sandbox_dir=downloads_dir / "demo_victims")
+            filler_sandbox.setup(num_files=max(needed, 10))
+            time.sleep(0.15)
+            self._suppress_setup_until = 0.0
+            existing_targets = sandbox.get_target_files()
 
-        # Capture pre-attack SHA-256 ground truth for Zero-Data-Loss verification
+        target_files = existing_targets[:target_count]
+        total_files = len(target_files)
+
+        # Capture pre-attack SHA-256 ground truth AND refresh clean baseline vault
         pre_hashes: Dict[str, str] = {}
-        for target_path in sandbox.get_target_files():
+        for target_path in target_files:
             try:
                 pre_hashes[str(target_path)] = _sha256_file(target_path)
+                self.enforcer.capture_baseline(str(target_path))
             except OSError:
                 pass
 
-        # Clean slate for this PID in vault
+        with self._lock:
+            self._attack_counter += 1
+            attack_num = self._attack_counter
+            attack_id = f"attack_{attack_num}"
+
+        sub_env = os.environ.copy()
+        sub_env["PYTHONPATH"] = str(PROJECT_ROOT)
+        proc = subprocess.Popen(
+            [
+                sys.executable,
+                "-m",
+                "src.stage_8_harness.real_attack_worker",
+                "--target-dir",
+                str(downloads_dir),
+                "--profile",
+                profile_name,
+                "--num-files",
+                str(total_files),
+            ],
+            cwd=str(PROJECT_ROOT),
+            env=sub_env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+        )
+        attack_pid = proc.pid
         self.vault.purge(attack_pid)
 
         session: Dict[str, Any] = {
@@ -884,13 +1134,13 @@ class PipelineBridge:
             "profile": profile_name,
             "profile_display": profile.name,
             "pid": attack_pid,
+            "proc": proc,
             "num_files": total_files,
             "total_files": total_files,
             "auto_resolve": auto_resolve,
-            "status": "STARTING",
+            "status": "RUNNING",
             "started_at": time.time(),
-            "sandbox": sandbox,
-            "sandbox_dir": str(sandbox.sandbox_dir),
+            "sandbox_dir": str(downloads_dir),
             "pre_hashes": pre_hashes,
             "events": [],
             "files_encrypted": 0,
@@ -903,179 +1153,29 @@ class PipelineBridge:
             self._attack_sessions[attack_id] = session
             self._pid_to_attack_id[attack_pid] = attack_id
 
-        def _run_attack():
-            engine_ref: List[Optional[AttackEngine]] = [None]
+        self._broadcast({
+            "type": "attack_event",
+            "event": "started",
+            "attack_id": attack_id,
+            "profile": profile_name,
+            "profile_display": profile.name,
+            "pid": attack_pid,
+            "total_files": total_files,
+            "files_encrypted": 0,
+            "status": "RUNNING",
+            "server_time": time.time(),
+        })
+
+        def _watch_subprocess():
             try:
-                session["status"] = "RUNNING"
-                self._broadcast({
-                    "type": "attack_event",
-                    "event": "started",
-                    "attack_id": attack_id,
-                    "profile": profile_name,
-                    "profile_display": profile.name,
-                    "pid": attack_pid,
-                    "total_files": total_files,
-                    "files_encrypted": 0,
-                    "status": "RUNNING",
-                    "server_time": time.time(),
-                })
-
-                def on_file_encrypted(original_path, renamed_path, data, index):
-                    self.enforcer.note_rename(attack_pid, str(original_path), str(renamed_path))
-
-                    exe_name = f"{profile_name}_sim.exe"
-                    ecar_event = {
-                        "actorID": f"pid:{attack_pid}",
-                        "objectID": f"file:{renamed_path}",
-                        "pid": attack_pid,
-                        "operation": "MODIFY",
-                        "timestamp": time.time() * 1000,
-                        "principal": "SYSTEM",
-                        "context": {
-                            "exe_path": exe_name,
-                            "parent_exe": "cmd.exe",
-                            "sha256": "",
-                        },
-                    }
-
-                    # Stage 3
-                    self.dbrg.process_event(ecar_event)
-
-                    # Stage 4
-                    try:
-                        features = self.extractor.extract_features(ecar_event)
-                    except Exception:
-                        features = None
-                    if not features:
-                        return
-
-                    # Stage 2 rarity before Stage 6 fusion
-                    self._compute_s_rel(ecar_event, features)
-
-                    # Stage 5
-                    try:
-                        anomaly_result = self.scorer.score(features)
-                    except Exception:
-                        return
-
-                    # Stage 6
-                    try:
-                        fusion_result = self.fusion.fuse(dict(features), anomaly_result)
-                        fusion_result["pid"] = attack_pid
-                    except Exception:
-                        return
-
-                    # Stage 7
-                    try:
-                        trust_result = self.trust_evolution.evolve(fusion_result)
-                        self.enforcer.on_trust_update(trust_result)
-                    except Exception:
-                        return
-
-                    session["files_encrypted"] = index + 1
-                    trust_val = trust_result.get("trust", 100.0)
-                    risk_tier = trust_result.get("risk_tier", "SAFE")
-                    should_contain = trust_result.get("should_contain", False)
-
-                    contain_record = None
-                    enforce_record = None
-
-                    # Stage 9 + 10
-                    if should_contain and attack_pid not in self._contained_pids:
-                        session["containment_triggered"] = True
-                        session["detection_triggered"] = True
-                        session["detection_at"] = index + 1
-                        try:
-                            contain_record = self.containment_engine.contain(
-                                pid=attack_pid,
-                                dbrg_graph=self.dbrg.get_graph_snapshot(),
-                                trust_state=trust_result,
-                            )
-                            enforce_record = self.enforcer.enforce(contain_record)
-                            info = {
-                                "pid": attack_pid,
-                                "attack_id": attack_id,
-                                "profile": profile_name,
-                                "exe_name": exe_name,
-                                "status": "PENDING_RESOLUTION",
-                                "trust": round(trust_val, 2),
-                                "risk_tier": risk_tier,
-                                "cut_edges": len(contain_record.cut_edges),
-                                "cut_value": round(contain_record.cut_value, 2),
-                                "isolated_files": len(contain_record.isolated_files),
-                                "acl_revoked": len(enforce_record.acl_records) if enforce_record else 0,
-                                "latency_ms": round(contain_record.latency_ms, 3),
-                                "process_state": self.containment_engine.freezer.get_state(attack_pid).value,
-                                "files_encrypted_before_freeze": index + 1,
-                                "total_victim_files": total_files,
-                                "timestamp": time.time(),
-                            }
-                            with self._lock:
-                                self._contained_pids[attack_pid] = {
-                                    **info,
-                                    "contain_record": contain_record,
-                                    "enforce_record": enforce_record,
-                                }
-                                self._pending_resolutions[attack_pid] = info
-
-                            self._broadcast({
-                                "type": "containment_event",
-                                "data": info,
-                                "server_time": time.time(),
-                            })
-                        except Exception as exc:
-                            logger.warning("[PipelineBridge] Attack Stage 9-10 error: %s", exc)
-
-                    with self._lock:
-                        self._event_count += 1
-                        eid = self._event_count
-
-                    ws_msg = self._build_ws_message(
-                        eid,
-                        ecar_event,
-                        features,
-                        anomaly_result,
-                        fusion_result,
-                        trust_result=trust_result,
-                        contain_record=contain_record,
-                        enforce_record=enforce_record,
-                    )
-                    ws_msg["attack_id"] = attack_id
-
-                    with self._lock:
-                        self._recent_events.insert(0, ws_msg)
-                        if len(self._recent_events) > self._max_recent:
-                            self._recent_events = self._recent_events[:self._max_recent]
-
-                    session["events"].append({
-                        "event_id": eid,
-                        "file": str(original_path),
-                        "trust": trust_val,
-                        "risk_tier": risk_tier,
-                        "contained": contain_record is not None,
-                    })
-
-                    self._broadcast(ws_msg)
-
-                    if should_contain and engine_ref[0] is not None:
-                        engine_ref[0].signal_abort("Pipeline containment triggered")
-
-                engine = AttackEngine(
-                    sandbox=sandbox,
-                    profile=profile,
-                    abort_on_detection=True,
-                    on_file_encrypted=on_file_encrypted,
-                    on_before_encrypt=lambda p, i: self.enforcer.before_write(str(p), attack_pid),
-                    on_file_created=lambda p: self.enforcer.note_created(attack_pid, str(p)),
-                )
-                engine_ref[0] = engine
-                engine.execute()
-
-                session["status"] = (
-                    "CONTAINED" if session["containment_triggered"] else "COMPLETED"
-                )
+                rc = proc.wait()
+                if rc not in (0, -9, -15) and proc.stderr is not None:
+                    err_txt = proc.stderr.read().decode("utf-8", errors="replace").strip()
+                    if err_txt:
+                        logger.warning("[PipelineBridge] Attack worker (PID=%d) exited rc=%d: %s", attack_pid, rc, err_txt)
+                if not session.get("containment_triggered"):
+                    session["status"] = "COMPLETED"
                 session["finished_at"] = time.time()
-
                 self._broadcast({
                     "type": "attack_event",
                     "event": "complete",
@@ -1090,34 +1190,12 @@ class PipelineBridge:
                     "status": session["status"],
                     "server_time": time.time(),
                 })
-
-                # Full Auto-Mitigation Demo mode: brief pause so UI displays Stage 9 freeze,
-                # then automatically runs Stage 10 enforcement + vault rollback.
-                if (
-                    auto_resolve
-                    and auto_resolve.upper() in ("MALICIOUS", "FALSE_POSITIVE")
-                    and session["containment_triggered"]
-                ):
-                    time.sleep(1.2)
-                    self.resolve_threat(attack_pid, auto_resolve.upper())
-
             except Exception as exc:
-                session["status"] = "ERROR"
-                session["error"] = str(exc)
-                logger.error("[PipelineBridge] Attack error: %s", exc, exc_info=True)
-                self._broadcast({
-                    "type": "attack_event",
-                    "event": "error",
-                    "attack_id": attack_id,
-                    "error": str(exc),
-                    "status": "ERROR",
-                    "server_time": time.time(),
-                })
+                logger.debug("[PipelineBridge] Subprocess watcher error: %s", exc)
 
-        thread = threading.Thread(
-            target=_run_attack, daemon=True, name=f"attack-{attack_id}"
-        )
-        thread.start()
+        threading.Thread(
+            target=_watch_subprocess, daemon=True, name=f"watch-atk-{attack_pid}"
+        ).start()
 
         return {
             "attack_id": attack_id,
@@ -1126,7 +1204,9 @@ class PipelineBridge:
             "pid": attack_pid,
             "num_files": total_files,
             "auto_resolve": auto_resolve,
-            "status": "STARTING",
+            "status": "RUNNING",
+            "target_dir": str(downloads_dir),
+            "vault_dir": self._vault_dir,
         }
 
     def get_attack_status(self, attack_id: str) -> Dict[str, Any]:

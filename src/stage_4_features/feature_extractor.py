@@ -117,15 +117,20 @@ class FeatureExtractor:
             timestamp: float = ecar_event.get("timestamp", time.time() * 1000)
             context: dict = ecar_event.get("context", {})
 
-            # Extract file path from objectID
+            # Extract file path from objectID (for FILE_MOVE, prefer dest_path for content sampling)
             file_path = object_id
             if file_path.startswith("file:"):
                 file_path = file_path[5:]
 
+            dest_path = context.get("dest_path")
+            sample_path = dest_path if (operation == "FILE_MOVE" and dest_path) else file_path
+
             t_now = timestamp / 1000.0 if timestamp > 1e12 else timestamp
 
             # ── 2. 4KB Buffer Sampling & Content Entropy ─────────────────
-            data = read_file_head(file_path, BUFFER_SIZE)
+            data = read_file_head(sample_path, BUFFER_SIZE)
+            if data is None and sample_path != file_path:
+                data = read_file_head(file_path, BUFFER_SIZE)
 
             if data is not None:
                 entropy_raw = shannon_entropy(data)

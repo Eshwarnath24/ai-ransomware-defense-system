@@ -19,6 +19,7 @@ import asyncio
 from contextlib import asynccontextmanager
 import logging
 import os
+import platform
 import sys
 import warnings
 from pathlib import Path
@@ -67,21 +68,67 @@ class BenignRequest(BaseModel):
 
 ws_manager = WebSocketManager()
 
-# Realistic sandbox in user's Downloads folder (with project root fallback)
-try:
-    _downloads_sandbox = (Path.home() / "Downloads" / "ards_sandbox").resolve()
-    _downloads_sandbox.mkdir(parents=True, exist_ok=True)
-    SANDBOX_DIR = _downloads_sandbox
-except (PermissionError, OSError):
-    SANDBOX_DIR = (PROJECT_ROOT / "monitored_test_dir").resolve()
-    SANDBOX_DIR.mkdir(parents=True, exist_ok=True)
 
-WATCH_DIR = SANDBOX_DIR
+def _load_monitor_settings() -> tuple:
+    """Resolve Stage 1 sensor mode and fanotify mount from env vars or config.yaml."""
+    sensor = os.environ.get("ARDS_SENSOR", "").strip().lower()
+    mount = os.environ.get("ARDS_MOUNT", "").strip()
+    sync_perm_env = os.environ.get("ARDS_FANOTIFY_SYNC_PERM", "").strip().lower()
+    sync_perm = True if not sync_perm_env else sync_perm_env in ("1", "true", "yes")
+
+    cfg_path = PROJECT_ROOT / "config.yaml"
+    if cfg_path.is_file():
+        try:
+            import yaml  # type: ignore[import-untyped]
+            with open(cfg_path, "r") as f:
+                cfg = yaml.safe_load(f) or {}
+            mon = cfg.get("monitor", {}) or {}
+            if not sensor:
+                sensor = str(mon.get("sensor", "inotify")).strip().lower()
+            if not mount:
+                mount = str(mon.get("fanotify_mount", "/mnt/user_home")).strip()
+            if not sync_perm_env and "fanotify_sync_perm" in mon:
+                sync_perm = bool(mon.get("fanotify_sync_perm", True))
+        except Exception as exc:
+            logger.warning("[Backend] Failed to load monitor settings from config.yaml: %s", exc)
+
+    if sensor not in ("inotify", "fanotify"):
+        sensor = "inotify"
+    if not mount:
+        mount = "/mnt/user_home"
+    return sensor, mount, sync_perm
+
+
+SENSOR_MODE, FANOTIFY_MOUNT, FANOTIFY_SYNC_PERM = _load_monitor_settings()
+
+# Monitor the dedicated user-data mount in fanotify mode, or the complete VM Downloads
+# directory in inotify mode (isolated inside this VM/OS).
+if SENSOR_MODE == "fanotify" and Path(FANOTIFY_MOUNT).is_dir():
+    SANDBOX_DIR = Path(FANOTIFY_MOUNT).resolve()
+    WATCH_DIR = SANDBOX_DIR
+else:
+    try:
+        DOWNLOADS_DIR = (Path.home() / "Downloads").resolve()
+        DOWNLOADS_DIR.mkdir(parents=True, exist_ok=True)
+        SANDBOX_DIR = DOWNLOADS_DIR
+        WATCH_DIR = DOWNLOADS_DIR
+    except (PermissionError, OSError):
+        SANDBOX_DIR = (PROJECT_ROOT / "monitored_test_dir").resolve()
+        SANDBOX_DIR.mkdir(parents=True, exist_ok=True)
+        WATCH_DIR = SANDBOX_DIR
+
+_watch_paths = [str(WATCH_DIR)]
+_monitored_fallback = str((PROJECT_ROOT / "monitored_test_dir").resolve())
+if SENSOR_MODE != "fanotify" and _monitored_fallback not in _watch_paths:
+    _watch_paths.append(_monitored_fallback)
 
 bridge = PipelineBridge(
-    watch_paths=[str(SANDBOX_DIR), str((PROJECT_ROOT / "monitored_test_dir").resolve())],
+    watch_paths=_watch_paths,
     ws_manager=ws_manager,
     sandbox_dir=SANDBOX_DIR,
+    sensor=SENSOR_MODE,
+    fanotify_mount=FANOTIFY_MOUNT,
+    fanotify_sync_perm=FANOTIFY_SYNC_PERM,
 )
 
 
@@ -188,6 +235,13 @@ async def health_check():
         "stages_active": [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11],
         "ws_clients": ws_manager.client_count,
         "pipeline_running": bridge._running,
+        "os_platform": platform.system(),
+        "hostname": platform.node(),
+        "watch_paths": bridge.watch_paths,
+        "sensor_mode": bridge.sensor_mode,
+        "fanotify_mount": bridge.fanotify_mount if bridge.sensor_mode == "fanotify" else None,
+        "vault_dir": bridge._vault_dir,
+        "enforce_dry_run": bridge.enforcer.dry_run,
     }
 
 

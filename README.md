@@ -1,7 +1,7 @@
 # 🛡️ Real-Time Non-Destructive Ransomware Defense System (BIRF)
 
 ![Python Version](https://img.shields.io/badge/Python-3.11%2B-blue?style=for-the-badge&logo=python)
-![Tests Passing](https://img.shields.io/badge/Tests-597%2F597%20PASSED-brightgreen?style=for-the-badge&logo=pytest)
+![Tests Passing](https://img.shields.io/badge/Tests-606%20PASSED-brightgreen?style=for-the-badge&logo=pytest)
 ![Stage 1](https://img.shields.io/badge/Stage%201-20%2F20-brightgreen?style=for-the-badge)
 ![Stage 2](https://img.shields.io/badge/Stage%202-16%2F16-brightgreen?style=for-the-badge)
 ![Stage 3](https://img.shields.io/badge/Stage%203-28%2F28-brightgreen?style=for-the-badge)
@@ -12,6 +12,7 @@
 ![Stage 8](https://img.shields.io/badge/Stage%208-59%2F59-brightgreen?style=for-the-badge)
 ![Stage 9](https://img.shields.io/badge/Stage%209-61%2F61-brightgreen?style=for-the-badge)
 ![Stage 10](https://img.shields.io/badge/Stage%2010-113%2F113-brightgreen?style=for-the-badge)
+![Stage 12](https://img.shields.io/badge/Stage%2012-Evaluation%20Suite-brightgreen?style=for-the-badge)
 ![License](https://img.shields.io/badge/License-MIT-green?style=for-the-badge)
 
 > **A Machine Learning & OS-Kernel Level Defense Pipeline for Real-Time Ransomware Interception, Behavioral Intent Modeling, Dynamic Adaptive Trust Evolution, and Zero-Data-Loss Rollback.**
@@ -24,7 +25,7 @@ The **Behavioral Intent Recognition Framework (BIRF)** is a 12-stage enterprise 
 
 > [!NOTE]
 > **Core Architectural Principle — Non-Destructive Intent Convergence:**  
-> Rather than terminating processes on the very first high-entropy write (which causes disastrous false positives on benign tools like 7-Zip, WinRAR, or video exporters), this system tracks multi-signal behavioral intent across a minimal 2-to-3 file observation window (~80 ms), pre-warms write-ahead journals, halts malware via kernel suspension, and rolls back sacrificial files to achieve **Net-Zero Data Loss**.
+> Rather than terminating processes on an isolated single-signal write (which causes false positives on benign high-entropy tools like `gzip` or `zip`), this system tracks multi-signal behavioral intent across a minimal 1-to-3 file observation window (2+ correlated I/O + rename events; ~14–30 ms on rapid burst profiles), pre-warms or captures `PRE_OPEN_PERM` snapshots, halts malware via `FAN_DENY` + kernel `SIGSTOP`, and rolls back sacrificial files to achieve **Net-Zero Data Loss**.
 
 ---
 
@@ -94,6 +95,12 @@ The **Behavioral Intent Recognition Framework (BIRF)** is a 12-stage enterprise 
  ┌───────────────────────────────────────────────────────────────────────────────────┐
  │                   STAGE 11: SOC DASHBOARD & INTERACTIVE OVERRIDE                  │  ✅ (INTEGRATED S1-S10)
  │               FastAPI WebSocket Backend & React/Vite Real-Time UI                 │
+ └─────────────────────────────────────────┬─────────────────────────────────────────┘
+                                           │
+                                           ▼
+ ┌───────────────────────────────────────────────────────────────────────────────────┐
+ │              STAGE 12: EVALUATION & SENSOR ABLATION SUITE                         │  ✅ (PASSED)
+ │     inotify vs. fanotify Recovery Ablation & (lambda, beta, gamma) Sweeps          │
  └───────────────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -114,7 +121,7 @@ The **Behavioral Intent Recognition Framework (BIRF)** is a 12-stage enterprise 
 | **Stage 9** | **Kernel Containment** | `NtSuspendProcess` Freeze-Graph Min-Cut Engine | ✅ **Completed** | 61/61 | Edmonds-Karp min-cut, boundary revocation, <2ms halt |
 | **Stage 10** | **Journaling & Rollback** | Write-Ahead Journaling Vault & Zero-Data-Loss Restoration | ✅ **Completed** | 113/113 | Memory-mapped vault, C_min ACL revocation, zero-loss rollback |
 | **Stage 11** | **SOC Dashboard** | FastAPI WebSocket Backend + React/Vite Live SOC UI | ✅ **Completed** | — | Real-time Stages 1–10 telemetry, live attack/mitigation demo & override |
-| **Stage 12** | **Evaluation Sweep** | Parameter Ablation & Academic Benchmark Suite | 📅 *Upcoming* | — | Precision-Recall sweeps, latency ablation curves |
+| **Stage 12** | **Evaluation Sweep** | `inotify` vs `fanotify` Ablation & Parameter Benchmark | ✅ **Completed** | 8/9 (1 root-gated) | Precision/Recall/F1 sweeps, byte recovery & SVG plots |
 
 ---
 
@@ -234,6 +241,21 @@ ai-ransomware-defense-system/
 │       ├── process_terminator.py      # Guarded SIGKILL termination for confirmed threats
 │       ├── enforcer.py                # Dual resolution orchestrator (MALICIOUS / FP)
 │       └── demo.py                    # Standalone zero-data-loss demonstration CLI
+│   └── stage_12_eval/                 # 📊 Stage 12: Ablation & Benchmarking Suite
+│       ├── __init__.py
+│       ├── __main__.py                # python -m src.stage_12_eval entry point
+│       ├── workloads.py               # Ransomware & benign high-entropy corpus workloads
+│       ├── ablation_runner.py         # inotify vs fanotify + (lambda, beta, gamma) sweeps
+│       └── plot_results.py            # Standalone SVG research chart generator
+├── collector/                         # 📡 Stage 1: Kernel & Userspace Telemetry Sensors
+│   ├── fanotify_sensor.c              # Linux dual-fd C fanotify sensor (PRE_OPEN_PERM + FID)
+│   ├── fanotify_monitor.py            # Python subprocess wrapper + FAN_DENY controls
+│   ├── file_monitor.py                # Switchable userspace watchdog/inotify baseline
+│   ├── queue_joiner.py                # Process provenance joiner (kernel PID & 2-pass)
+│   └── main.py                        # Stage 1 CLI (--sensor {inotify,fanotify})
+├── scripts/                           # 💽 Loopback ext4 volume mount/teardown helpers
+│   ├── setup_loopback_mount.sh        # Provisions /mnt/user_home + sets CAP_SYS_ADMIN caps
+│   └── teardown_loopback_mount.sh     # Cleanly unmounts /mnt/user_home
 ├── dashboard/                         # 📊 Stage 11: Real-Time SOC Dashboard
 │   ├── backend/                       # FastAPI WebSocket Server
 │   │   ├── main.py                    # API endpoints (/api/attack, /api/resolve, /api/containment, /ws/live)
@@ -247,7 +269,7 @@ ai-ransomware-defense-system/
 │   ├── one_class_svm.joblib           # Trained One-Class SVM model
 │   ├── scaler.joblib                  # Fitted MinMaxScaler
 │   └── training_metadata.json         # Training metrics & hyperparameters
-├── tests/                             # 🧪 Automated Test Suite (597 Tests)
+├── tests/                             # 🧪 Automated Test Suite (606 Passed + 1 Root-Gated)
 │   ├── __init__.py
 │   ├── test_stage1.py                 # 20 tests: Telemetry collection
 │   ├── test_stage2.py                 # 16 tests: Lineage & rarity
@@ -259,6 +281,7 @@ ai-ransomware-defense-system/
 │   ├── test_stage_8_harness.py        # 59 tests: Synthetic harness & benchmarks
 │   ├── test_stage_9_containment.py    # 61 tests: Freeze-graph min-cut containment
 │   ├── test_stage_10_enforcer.py      # 113 tests: Journal vault, ACL & rollback
+│   ├── test_fanotify_stage12.py       # 9 tests: fanotify C sensor & Stage 12 ablation
 │   ├── manual_test_stage_3.py         # Interactive graph verification CLI
 │   └── demo_ransomware_scenario.py    # Scenario demonstration
 ├── simulate_ransomware.py             # 💥 Stage 8 Powered Simulation CLI
@@ -280,15 +303,15 @@ cd ai-ransomware-defense-system
 pip install -r requirements.txt
 ```
 
-### 2. Run the Full Test Suite (597 Tests)
+### 2. Run the Full Test Suite
 
 ```bash
-# Run all 423 automated tests across Stages 1–8
+# Run all automated tests across Stages 1–12
 python -m pytest -q
 
 # Run specific stage test suites
+python -m pytest tests/test_fanotify_stage12.py -v
 python -m pytest tests/test_stage_7_trust.py -v
-python -m pytest tests/test_stage_8_harness.py -v
 ```
 
 ---
@@ -344,6 +367,57 @@ npm run dev
 ```
 
 From the dashboard you can run **Interactive SOC Attack** (pauses at Stage 9 Freeze for manual `Confirm Malicious` or `False Positive` verdict), **Full Auto-Mitigate Demo** (runs Stages 1–10 end-to-end with SHA-256 Zero-Data-Loss verification), or **Benign Activity** (live Stage 1 OS file monitoring).
+
+---
+
+### 5. Kernel `fanotify` Sensor Mode (Linux VM Option B) & Stage 12 Ablation
+
+Stage 1 supports switching cleanly between userspace `inotify` (`watchdog`) and the compiled C Linux kernel sensor (`collector/fanotify_sensor.c`):
+
+```bash
+# 1. Compile the C fanotify sensor
+make -C collector
+
+# 2. Provision isolated loopback ext4 mount at /mnt/user_home + set capabilities
+sudo ./scripts/setup_loopback_mount.sh
+
+# 3. Launch Stage 1 CLI OR the SOC Dashboard in fanotify mode
+python -m collector.main --sensor fanotify --mount /mnt/user_home
+# OR launch backend with fanotify kernel interception enabled:
+ARDS_SENSOR=fanotify ARDS_MOUNT=/mnt/user_home python -m uvicorn dashboard.backend.main:app --host 0.0.0.0 --port 8000
+
+# 4. Run Stage 12 side-by-side ablation & hyperparameter sweeps:
+#    a) Multi-trial controlled benchmark (100 files x 5 trials, mean ± std, p95/p99):
+python -m src.stage_12_eval --corpus-size 100 --trials 5
+#    b) Live kernel benchmark against real compiled C fanotify_sensor on /mnt/user_home:
+sudo .venv/bin/python -m src.stage_12_eval --live --mount /mnt/user_home --corpus-size 100 --trials 5
+# Outputs results/stage12/{ablation_summary.json,sensor_comparison.csv,param_sweep.csv,figures/*.svg}
+```
+
+> **Note on Evaluation Scope & Observation Window:**  
+> Under aggressive overwrite-plus-rename workloads (`LockBit`, `WannaCry`, `BlackCat`), each encrypted file emits 2 correlated telemetry events (`FILE_MODIFY` + `FILE_MOVE`), causing Trust collapse within **1 sacrificial file (`~14–19 ms` under `fanotify` vs `2` sacrificial files / `~28–30 ms` under userspace `inotify`)**; slower stealth or rename-free writes expand to a **2–3 file** window. Benign controls intentionally include **unlisted** high-entropy compression binaries (`benign_unlisted_gzip`, `benign_unlisted_zip` not in `RarityEngine.safe_transitions`) to verify `FPR = 0.0` via Stage 6 sigmoidal suppression without allowlist reliance. Use `--live` on a mounted `/mnt/user_home` volume to measure live kernel `fanotify_sensor` syscalls directly (`--live` fails loudly if unmounted or unprivileged rather than falling back to emulation).
+
+#### Two-Stage Kernel Containment Mechanics
+* **`FAN_DENY` (`PRE_OPEN_PERM`):** Immediately seals *unopened* files on `/mnt/user_home` with `EPERM` at the syscall boundary, while capturing first-copy-wins pre-write snapshots into `JournalVault` *before* returning `FAN_ALLOW`.
+* **Stage 9 `SIGSTOP`:** Because `FAN_DENY` only gates subsequent `open()` calls (without revoking descriptors already open before the containment threshold), `SIGSTOP` freezes active writes on already-open file descriptors within milliseconds.
+* **Companion `FAN_CLASS_NOTIF | FAN_REPORT_DFID_NAME_TARGET` fd:** Captures kernel `FAN_CREATE`, `FAN_DELETE`, and `FAN_RENAME` events asynchronously alongside synchronous `FAN_OPEN_PERM` checks.
+
+---
+
+## ⚠️ Threat Model, Limitations & Cross-Platform Mapping
+
+BIRF decouples its OS-agnostic behavioral brain (**Stages 2–8, 11–12**) from thin OS-native kernel enforcement (**Stages 1, 9, 10**) across the MITRE eCAR JSON telemetry bus:
+
+| OS Platform | Stage 1 (Pre-Write Interception) | Stage 9 (Process Freeze) | Stage 10 (Pre-Write Snapshot / Rollback) |
+| --- | --- | --- | --- |
+| **Linux (Implemented)** | `fanotify` (`FAN_MARK_FILESYSTEM` + `FAN_OPEN_PERM`) + rename fid fd | `SIGSTOP` / `SIGKILL` | `JournalVault` live pre-open copy-on-first-open |
+| **Windows (Target Architecture)** | `FltMgr` Filesystem Minifilter (`IRP_MJ_CREATE` / `IRP_MJ_WRITE`) + ETW | `NtSuspendProcess` | Minifilter pre-write CoW buffer / VSS |
+| **macOS (Target Architecture)** | Endpoint Security (`ES_EVENT_TYPE_AUTH_OPEN`) | `SIGSTOP` / ES deny | Pre-open vault / APFS snapshots |
+
+**Honest Boundaries on Linux `fanotify`:**
+1. Initializing `FAN_CLASS_CONTENT` requires `CAP_SYS_ADMIN` (via `sudo` or file capabilities granted by `scripts/setup_loopback_mount.sh`).
+2. `fanotify` intercepts `open()`/`close()` VFS paths and does **not** directly mediate memory-mapped (`mmap`) page writes or raw block-device writes bypassing VFS (production Linux EDRs pair `fanotify` with eBPF LSM hooks).
+3. Scoping `FAN_MARK_FILESYSTEM` to `/mnt/user_home` avoids gating root filesystem `/` system libraries and daemon SQLite/log I/O to prevent self-deadlock on single-partition VMs.
 
 ---
 

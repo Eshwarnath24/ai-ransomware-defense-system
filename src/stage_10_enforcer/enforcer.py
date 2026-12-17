@@ -255,6 +255,14 @@ class Enforcer:
 
         return self.vault.snapshot(path, pid)
 
+    def capture_baseline(self, path: str) -> Optional[JournalEntry]:
+        """Snapshot a clean file into the baseline vault (PID 0)."""
+        return self.vault.snapshot_baseline(path)
+
+    def bind_baseline(self, path: str, pid: int) -> Optional[JournalEntry]:
+        """Bind a clean baseline pre-image to *pid* (first-copy-wins)."""
+        return self.vault.bind_baseline(path, pid)
+
     def note_rename(self, pid: int, old: str, new: str) -> None:
         """Forward a rename event to the vault."""
         self.vault.note_rename(pid, old, new)

@@ -43,8 +43,9 @@ _PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(_PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(_PROJECT_ROOT))
 
-from collector.file_monitor    import FileMonitor
-from collector.process_monitor import ProcessMonitor
+from collector.file_monitor     import FileMonitor
+from collector.fanotify_monitor import FanotifyMonitor
+from collector.process_monitor  import ProcessMonitor
 from collector.queue_joiner    import QueueJoiner
 from collector.db_writer       import DBWriter
 
@@ -168,8 +169,8 @@ def _is_admin() -> bool:
 
 # ─── Main ──────────────────────────────────────────────────────────────────────
 
-def main() -> None:
-    # ── Argument parsing ─────────────────────────────────────────────────────
+def build_arg_parser() -> argparse.ArgumentParser:
+    """Build Stage 1 CLI argument parser."""
     parser = argparse.ArgumentParser(
         description="AI Ransomware Defense — Stage 1: Telemetry Collection"
     )
@@ -179,11 +180,27 @@ def main() -> None:
         help="Path to config.yaml (default: project root)",
     )
     parser.add_argument(
+        "--sensor",
+        choices=["inotify", "fanotify"],
+        default=None,
+        help="Stage 1 filesystem sensor backend (default from config.yaml)",
+    )
+    parser.add_argument(
+        "--mount",
+        default=None,
+        help="Mount path for fanotify sensor (default from config.yaml)",
+    )
+    parser.add_argument(
         "--verbose", "-v",
         action="store_true",
         help="Enable DEBUG logging",
     )
-    args = parser.parse_args()
+    return parser
+
+
+def main() -> None:
+    # ── Argument parsing ─────────────────────────────────────────────────────
+    args = build_arg_parser().parse_args()
 
     # ── Load config ──────────────────────────────────────────────────────────
     cfg = _load_config(args.config)
@@ -229,11 +246,20 @@ def main() -> None:
         skip_system_pids  = cfg["process_monitor"]["skip_system_pids"],
     )
 
-    file_monitor = FileMonitor(
-        paths           = cfg["monitor"]["paths"],
-        recursive       = cfg["monitor"]["recursive"],
-        dedup_window_ms = cfg["monitor"].get("dedup_window_ms", 50),
-    )
+    sensor_mode = args.sensor or cfg["monitor"].get("sensor", "inotify")
+    if sensor_mode == "fanotify":
+        mount_path = args.mount or cfg["monitor"].get("fanotify_mount", "/mnt/user_home")
+        file_monitor = FanotifyMonitor(
+            mount_path=mount_path,
+            sync_perm=cfg["monitor"].get("fanotify_sync_perm", True),
+            vault_dir=cfg.get("stage_10", {}).get("vault_dir", "mitigation_vault"),
+        )
+    else:
+        file_monitor = FileMonitor(
+            paths           = cfg["monitor"]["paths"],
+            recursive       = cfg["monitor"]["recursive"],
+            dedup_window_ms = cfg["monitor"].get("dedup_window_ms", 50),
+        )
 
     queue_joiner = QueueJoiner(
         raw_queue        = raw_queue,

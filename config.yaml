@@ -8,6 +8,9 @@
 # File Monitor settings
 # -----------------------------------------------------------
 monitor:
+  sensor: "inotify"        # inotify (userspace) | fanotify (kernel FAN_OPEN_PERM)
+  fanotify_mount: "/mnt/user_home"
+  fanotify_sync_perm: true # Synchronous pre-open vault snapshot & FAN_DENY gate
   paths:
     - "~/Downloads"
     - "~/Documents"
@@ -157,7 +160,7 @@ stage_8:
 # Stage 10: Fine-Grained Enforcer, Journaling & Rollback
 # -----------------------------------------------------------
 stage_10:
-  vault_dir: ""                        # Empty = platform temp dir + .journal_vault
+  vault_dir: "mitigation_vault"        # Dedicated visible vault in project root
   block_size: 65536                    # mmap copy chunk size (64 KB)
   max_vault_bytes: 536870912           # 512 MB total vault cap
   max_file_bytes: 268435456            # 256 MB per-file cap

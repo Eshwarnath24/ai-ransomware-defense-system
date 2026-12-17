@@ -206,8 +206,21 @@ class SandboxManager:
         Root directory for the sandbox. Defaults to ``PROJECT_ROOT/sandbox_env``.
     """
 
-    def __init__(self, sandbox_dir: Optional[Path] = None) -> None:
+    def __init__(
+        self,
+        sandbox_dir: Optional[Path] = None,
+        exclude_dir_names: Optional[Set[str]] = None,
+        exclude_suffixes: Optional[Set[str]] = None,
+        max_file_bytes: Optional[int] = None,
+    ) -> None:
         self._sandbox_dir = (sandbox_dir or DEFAULT_SANDBOX_DIR).resolve()
+        self._exclude_dir_names: Set[str] = {
+            d.lower() for d in (exclude_dir_names or set())
+        }
+        self._exclude_suffixes: Set[str] = {
+            s.lower() for s in (exclude_suffixes or set())
+        }
+        self._max_file_bytes = max_file_bytes
         self._created_files: List[Path] = []
         self._is_setup = False
 
@@ -234,7 +247,38 @@ class SandboxManager:
                 f"SECURITY VIOLATION: Path '{resolved}' escapes sandbox "
                 f"boundary '{self._sandbox_dir}'. Operation blocked."
             )
+        if self._is_protected_path(resolved):
+            raise SandboxEscapeError(
+                f"SECURITY VIOLATION: Path '{resolved}' is inside a protected "
+                f"system/IDE exclusion. Operation blocked."
+            )
         return resolved
+
+    def _is_protected_path(self, resolved: Path) -> bool:
+        """Return True if *resolved* matches configured directory/suffix/size exclusions."""
+        try:
+            rel_parts = resolved.relative_to(self._sandbox_dir).parts
+        except ValueError:
+            return True
+        for part in rel_parts[:-1] if resolved.is_file() or not resolved.exists() else rel_parts:
+            if part.lower() in self._exclude_dir_names or part.startswith("."):
+                return part.lower() in self._exclude_dir_names
+        if rel_parts and rel_parts[0].lower() in self._exclude_dir_names:
+            return True
+        for part in rel_parts:
+            if part.lower() in self._exclude_dir_names:
+                return True
+        if resolved.name.lower().endswith(".tar.gz") and ".gz" in self._exclude_suffixes:
+            return True
+        if resolved.suffix.lower() in self._exclude_suffixes:
+            return True
+        if self._max_file_bytes is not None and resolved.is_file():
+            try:
+                if resolved.stat().st_size > self._max_file_bytes:
+                    return True
+            except OSError:
+                return True
+        return False
 
     # ── Setup / Teardown ─────────────────────────────────────────────
 
@@ -325,6 +369,7 @@ class SandboxManager:
             if p.is_file()
             and p.suffix not in _RANSOMWARE_EXTENSIONS
             and p.name not in _RANSOM_NOTE_NAMES
+            and not self._is_protected_path(p.resolve())
         ]
 
         def _target_priority(p: Path):

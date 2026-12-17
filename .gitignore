@@ -26,5 +26,9 @@ env/
 venv/
 # Runtime test directories and local data
 monitored_test_dir/
+sandbox_env/
+mitigation_vault/
+results/
+collector/fanotify_sensor
 Dataset/RADAR-v0.0.1-beta/
 Dataset/goodware-logs.csv

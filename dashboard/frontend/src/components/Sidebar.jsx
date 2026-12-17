@@ -115,6 +115,26 @@ export default function Sidebar({ latestEvent }) {
           <span className="stat-label">⚖️ Resolutions</span>
           <span className="stat-value">{s10.total_resolutions ?? 0}</span>
         </div>
+        <div className="stat-row">
+          <span className="stat-label">🖥️ VM OS</span>
+          <span className="stat-value">{stats?.stage_1?.os_platform ?? '—'}</span>
+        </div>
+        <div className="stat-row">
+          <span className="stat-label">🛡️ Mode</span>
+          <span className="stat-value">{s9.dry_run === false ? 'REAL OS' : 'DRY-RUN'}</span>
+        </div>
+      </div>
+
+      <div className="sidebar-section" style={{ marginTop: '10px', fontSize: '0.68rem', color: 'var(--text-muted)', wordBreak: 'break-all' }}>
+        <div className="sidebar-section-title">VM Paths</div>
+        <div style={{ marginBottom: '6px' }}>
+          <strong>Watch:</strong>{' '}
+          <span className="mono">{stats?.stage_1?.watch_paths?.[0] ?? '—'}</span>
+        </div>
+        <div>
+          <strong>Vault:</strong>{' '}
+          <span className="mono">{s10.vault_dir ?? '—'}</span>
+        </div>
       </div>
     </aside>
   );

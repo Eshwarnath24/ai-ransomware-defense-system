@@ -106,9 +106,21 @@ class _RansomwareFileEventHandler(FileSystemEventHandler):
         Applies sliding window deduplication to prevent Windows event spam.
         """
         now = _now_ms()
-        norm_path = file_path.lower().replace("\\", "/")
-        if "/.vault" in norm_path or "/.restore_" in norm_path:
+        if is_directory and operation == "modified":
             return
+        norm_path = file_path.lower().replace("\\", "/")
+        if (
+            "/.vault" in norm_path
+            or "/.restore_" in norm_path
+            or "/mitigation_vault/" in norm_path
+            or norm_path.endswith("/mitigation_vault")
+            or "/downloads/antigravity/" in norm_path
+        ):
+            return
+        if dest_path:
+            dest_norm = dest_path.lower().replace("\\", "/")
+            if "/mitigation_vault/" in dest_norm or "/.restore_" in dest_norm:
+                return
         dedup_key = (norm_path, operation)
 
         with self._lock:

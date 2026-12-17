@@ -286,6 +286,13 @@ class ProcessFreezer:
     @staticmethod
     def _os_freeze(pid: int) -> tuple:
         """Send SIGSTOP (Unix) or simulate NtSuspendProcess (Windows)."""
+        if pid <= 1:
+            return False, f"Refused: pid={pid} is a protected system process"
+        if pid == os.getpid():
+            return False, "Refused: cannot freeze own process"
+        if pid == os.getppid():
+            return False, "Refused: cannot freeze parent process"
+
         if sys.platform == "win32":
             # On Windows, NtSuspendProcess requires ctypes + SeDebugPrivilege.
             # For safety, we log instead of calling the real API.
@@ -309,6 +316,13 @@ class ProcessFreezer:
     @staticmethod
     def _os_release(pid: int) -> tuple:
         """Send SIGCONT (Unix) or simulate NtResumeProcess (Windows)."""
+        if pid <= 1:
+            return False, f"Refused: pid={pid} is a protected system process"
+        if pid == os.getpid():
+            return False, "Refused: cannot release own process"
+        if pid == os.getppid():
+            return False, "Refused: cannot release parent process"
+
         if sys.platform == "win32":
             logger.warning(
                 "[Freezer] Real NtResumeProcess for PID=%d is not "
