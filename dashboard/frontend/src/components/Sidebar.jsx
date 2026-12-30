@@ -116,8 +116,12 @@ export default function Sidebar({ latestEvent }) {
           <span className="stat-value">{s10.total_resolutions ?? 0}</span>
         </div>
         <div className="stat-row">
-          <span className="stat-label">🖥️ VM OS</span>
+          <span className="stat-label">🖥️ Host OS</span>
           <span className="stat-value">{stats?.stage_1?.os_platform ?? '—'}</span>
+        </div>
+        <div className="stat-row">
+          <span className="stat-label">📡 Sensor</span>
+          <span className="stat-value">{stats?.stage_1?.sensor_mode ?? '—'}</span>
         </div>
         <div className="stat-row">
           <span className="stat-label">🛡️ Mode</span>
@@ -126,10 +130,13 @@ export default function Sidebar({ latestEvent }) {
       </div>
 
       <div className="sidebar-section" style={{ marginTop: '10px', fontSize: '0.68rem', color: 'var(--text-muted)', wordBreak: 'break-all' }}>
-        <div className="sidebar-section-title">VM Paths</div>
-        <div style={{ marginBottom: '6px' }}>
+        <div className="sidebar-section-title">Monitored Paths</div>
+        <div
+          style={{ marginBottom: '6px' }}
+          title={(stats?.stage_1?.watch_paths || []).join('\n')}
+        >
           <strong>Watch:</strong>{' '}
-          <span className="mono">{stats?.stage_1?.watch_paths?.[0] ?? '—'}</span>
+          <span className="mono">{stats?.stage_1?.watch_summary ?? stats?.stage_1?.watch_paths?.[0] ?? '—'}</span>
         </div>
         <div>
           <strong>Vault:</strong>{' '}

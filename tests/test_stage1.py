@@ -531,3 +531,69 @@ class TestEndToEnd:
                     os.unlink(db_path)
                 except Exception:
                     pass
+
+
+class TestSystemWideDiscoveryAndExemptions:
+
+    def test_os_noise_exemption_filters(self):
+        """Core OS/runtime paths must be exempted while user docs pass through."""
+        from collector.file_monitor import is_exempt_os_path
+
+        assert is_exempt_os_path(r"C:\Windows\System32\drivers\etc\hosts", exempt_os_paths=True) is True
+        assert is_exempt_os_path(r"C:\Users\Alice\AppData\Local\Temp\foo.tmp", exempt_os_paths=True) is True
+        assert is_exempt_os_path("/proc/1234/status", exempt_os_paths=True) is True
+        assert is_exempt_os_path("/usr/lib/x86_64-linux-gnu/libc.so", exempt_os_paths=True) is True
+        assert is_exempt_os_path("/home/alice/.cache/fontconfig/abc", exempt_os_paths=True) is True
+
+        assert is_exempt_os_path(r"C:\Users\Alice\Documents\thesis.docx", exempt_os_paths=True) is False
+        assert is_exempt_os_path("/home/alice/Desktop/notes.txt", exempt_os_paths=True) is False
+
+    def test_discover_system_watch_paths_exempts_os_dirs(self):
+        """discover_system_watch_paths must return user/data roots and exclude core OS trees."""
+        from collector.file_monitor import discover_system_watch_paths
+
+        rec_paths, shallow_paths = discover_system_watch_paths()
+        assert len(rec_paths) + len(shallow_paths) > 0
+        rec_lower = [p.lower().replace("\\", "/") for p in rec_paths]
+        if sys.platform == "win32":
+            assert not any(p.endswith("/windows") or "/windows/" in p for p in rec_lower)
+            assert not any(p.endswith("/appdata") or "/appdata/" in p for p in rec_lower)
+        else:
+            assert not any(p in ("/proc", "/sys", "/dev", "/usr", "/var", "/run") for p in rec_lower)
+
+    def test_file_monitor_shallow_and_dynamic_subdir(self, tmp_path):
+        """Shallow parent watch should dynamically attach recursive watch to newly created user subdirs."""
+        from collector.file_monitor import FileMonitor
+
+        parent_dir = tmp_path / "root_parent"
+        parent_dir.mkdir()
+        raw_q = queue.Queue(maxsize=100)
+        fm = FileMonitor(
+            paths=[],
+            recursive=True,
+            shallow_paths=[str(parent_dir)],
+            exempt_os_paths=False,
+            dynamic_subdir_watch=True,
+        )
+        fm.start(raw_q)
+        try:
+            time.sleep(0.3)
+            new_folder = parent_dir / "custom_user_folder"
+            new_folder.mkdir()
+            time.sleep(0.3)
+            target_file = new_folder / "live_doc.txt"
+            target_file.write_text("dynamic folder test", encoding="utf-8")
+
+            seen = False
+            deadline = time.monotonic() + 4.0
+            while time.monotonic() < deadline:
+                try:
+                    evt = raw_q.get(timeout=0.2)
+                    if "live_doc.txt" in evt.get("file_path", ""):
+                        seen = True
+                        break
+                except queue.Empty:
+                    continue
+            assert seen, "File inside dynamically created folder was not monitored"
+        finally:
+            fm.stop()

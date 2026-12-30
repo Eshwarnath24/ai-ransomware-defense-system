@@ -41,6 +41,8 @@ if str(PROJECT_ROOT) not in sys.path:
 
 from dashboard.backend.websocket_manager import WebSocketManager
 from dashboard.backend.pipeline_bridge import PipelineBridge
+from collector.fanotify_monitor import resolve_sensor_mode
+from collector.file_monitor import discover_system_watch_paths
 
 # Suppress verbose debug logging
 logging.basicConfig(
@@ -69,58 +71,121 @@ class BenignRequest(BaseModel):
 ws_manager = WebSocketManager()
 
 
-def _load_monitor_settings() -> tuple:
-    """Resolve Stage 1 sensor mode and fanotify mount from env vars or config.yaml."""
+def _load_monitor_settings() -> dict:
+    """Resolve Stage 1 sensor mode and Windows/Linux mounts dynamically."""
     sensor = os.environ.get("ARDS_SENSOR", "").strip().lower()
     mount = os.environ.get("ARDS_MOUNT", "").strip()
+    winfsp_mount = os.environ.get("ARDS_WINFSP_MOUNT", "").strip()
+    winfsp_backing = os.environ.get("ARDS_WINFSP_BACKING", "").strip()
+    etw_session = os.environ.get("ARDS_ETW_SESSION", "").strip()
     sync_perm_env = os.environ.get("ARDS_FANOTIFY_SYNC_PERM", "").strip().lower()
     sync_perm = True if not sync_perm_env else sync_perm_env in ("1", "true", "yes")
+    enable_companion_etw = True
+    fallback_buffer_bytes = 2 * 1024 * 1024
 
     cfg_path = PROJECT_ROOT / "config.yaml"
     if cfg_path.is_file():
         try:
             import yaml  # type: ignore[import-untyped]
-            with open(cfg_path, "r") as f:
+            with open(cfg_path, "r", encoding="utf-8") as f:
                 cfg = yaml.safe_load(f) or {}
             mon = cfg.get("monitor", {}) or {}
             if not sensor:
-                sensor = str(mon.get("sensor", "inotify")).strip().lower()
+                sensor = str(mon.get("sensor", "auto")).strip().lower()
             if not mount:
                 mount = str(mon.get("fanotify_mount", "/mnt/user_home")).strip()
+            if not winfsp_mount:
+                winfsp_mount = str(mon.get("winfsp_mount", "")).strip()
+            if not winfsp_backing:
+                winfsp_backing = str(mon.get("winfsp_backing_dir", "")).strip()
+            if not etw_session:
+                etw_session = str(mon.get("etw_session_name", "ARDS_ETW_FileMonitor")).strip()
             if not sync_perm_env and "fanotify_sync_perm" in mon:
                 sync_perm = bool(mon.get("fanotify_sync_perm", True))
+            if "enable_companion_etw" in mon:
+                enable_companion_etw = bool(mon.get("enable_companion_etw", True))
+            if "fallback_buffer_bytes" in mon:
+                fallback_buffer_bytes = int(mon.get("fallback_buffer_bytes", fallback_buffer_bytes))
         except Exception as exc:
             logger.warning("[Backend] Failed to load monitor settings from config.yaml: %s", exc)
 
-    if sensor not in ("inotify", "fanotify"):
-        sensor = "inotify"
     if not mount:
         mount = "/mnt/user_home"
-    return sensor, mount, sync_perm
+    if not etw_session:
+        etw_session = "ARDS_ETW_FileMonitor"
+    strict = os.environ.get("ARDS_STRICT_SENSOR", "").strip().lower() in ("1", "true", "yes")
+    resolved_sensor = resolve_sensor_mode(
+        sensor or "auto",
+        mount_path=mount,
+        winfsp_mount=winfsp_mount or None,
+        winfsp_backing_dir=winfsp_backing or None,
+        allow_fallback=not strict,
+    )
+    active_mount = winfsp_mount if resolved_sensor == "winfsp" and winfsp_mount else mount
+    return {
+        "sensor": resolved_sensor,
+        "mount": active_mount,
+        "sync_perm": sync_perm,
+        "winfsp_backing": winfsp_backing or None,
+        "etw_session": etw_session,
+        "enable_companion_etw": enable_companion_etw,
+        "fallback_buffer_bytes": fallback_buffer_bytes,
+    }
 
 
-SENSOR_MODE, FANOTIFY_MOUNT, FANOTIFY_SYNC_PERM = _load_monitor_settings()
+def _resolve_sandbox_dir(sensor_mode: str, active_mount: str) -> Path:
+    """
+    Resolve the attack/demo target directory dynamically for Windows and Linux.
+    Uses ``~/Downloads`` directly (or active pre-write mount in fanotify/winfsp mode).
+    """
+    custom_sandbox = os.environ.get("ARDS_SANDBOX_DIR", "").strip()
+    if custom_sandbox:
+        try:
+            target = Path(custom_sandbox).expanduser().resolve()
+            target.mkdir(parents=True, exist_ok=True)
+            return target
+        except (PermissionError, OSError) as exc:
+            logger.warning("[Backend] Custom ARDS_SANDBOX_DIR unusable (%s): %s", custom_sandbox, exc)
 
-# Monitor the dedicated user-data mount in fanotify mode, or the complete VM Downloads
-# directory in inotify mode (isolated inside this VM/OS).
-if SENSOR_MODE == "fanotify" and Path(FANOTIFY_MOUNT).is_dir():
-    SANDBOX_DIR = Path(FANOTIFY_MOUNT).resolve()
-    WATCH_DIR = SANDBOX_DIR
-else:
+    if sensor_mode in ("fanotify", "winfsp") and active_mount and Path(active_mount).is_dir():
+        return Path(active_mount).resolve()
+
     try:
-        DOWNLOADS_DIR = (Path.home() / "Downloads").resolve()
-        DOWNLOADS_DIR.mkdir(parents=True, exist_ok=True)
-        SANDBOX_DIR = DOWNLOADS_DIR
-        WATCH_DIR = DOWNLOADS_DIR
+        downloads_dir = (Path.home() / "Downloads").resolve()
+        downloads_dir.mkdir(parents=True, exist_ok=True)
+        return downloads_dir
     except (PermissionError, OSError):
-        SANDBOX_DIR = (PROJECT_ROOT / "monitored_test_dir").resolve()
-        SANDBOX_DIR.mkdir(parents=True, exist_ok=True)
-        WATCH_DIR = SANDBOX_DIR
+        fallback = (PROJECT_ROOT / "monitored_test_dir").resolve()
+        fallback.mkdir(parents=True, exist_ok=True)
+        return fallback
 
-_watch_paths = [str(WATCH_DIR)]
-_monitored_fallback = str((PROJECT_ROOT / "monitored_test_dir").resolve())
-if SENSOR_MODE != "fanotify" and _monitored_fallback not in _watch_paths:
-    _watch_paths.append(_monitored_fallback)
+
+_MON_CFG = _load_monitor_settings()
+SENSOR_MODE = _MON_CFG["sensor"]
+FANOTIFY_MOUNT = _MON_CFG["mount"]
+FANOTIFY_SYNC_PERM = _MON_CFG["sync_perm"]
+SANDBOX_DIR = _resolve_sandbox_dir(SENSOR_MODE, FANOTIFY_MOUNT)
+
+if SENSOR_MODE == "fanotify":
+    _watch_paths = [str(SANDBOX_DIR)]
+    _shallow_paths = []
+    _system_wide = False
+else:
+    _custom_watch = os.environ.get("ARDS_WATCH_PATHS", "").strip()
+    if _custom_watch:
+        _watch_paths = [str(Path(p).expanduser().resolve()) for p in _custom_watch.split(os.pathsep) if p.strip()]
+        _shallow_paths = []
+        _system_wide = False
+    else:
+        _watch_paths, _shallow_paths = discover_system_watch_paths()
+        _system_wide = True
+    _monitored_fallback = str((PROJECT_ROOT / "monitored_test_dir").resolve())
+    if _monitored_fallback not in _watch_paths and not any(
+        _monitored_fallback.startswith(p.rstrip("\\/") + os.sep) for p in _watch_paths
+    ):
+        _watch_paths.append(_monitored_fallback)
+
+WATCH_DIR = SANDBOX_DIR
 
 bridge = PipelineBridge(
     watch_paths=_watch_paths,
@@ -129,6 +194,13 @@ bridge = PipelineBridge(
     sensor=SENSOR_MODE,
     fanotify_mount=FANOTIFY_MOUNT,
     fanotify_sync_perm=FANOTIFY_SYNC_PERM,
+    shallow_watch_paths=_shallow_paths,
+    exempt_os_paths=_system_wide,
+    system_wide=_system_wide,
+    winfsp_backing_dir=_MON_CFG["winfsp_backing"],
+    etw_session_name=_MON_CFG["etw_session"],
+    enable_companion_etw=_MON_CFG["enable_companion_etw"],
+    fallback_buffer_bytes=_MON_CFG["fallback_buffer_bytes"],
 )
 
 
@@ -137,7 +209,12 @@ async def lifespan(app: FastAPI):
     """Lifespan context manager for startup and shutdown."""
     loop = asyncio.get_running_loop()
     bridge.start(loop)
-    logger.info("SOC Dashboard backend started. Watching: %s", WATCH_DIR)
+    logger.info(
+        "SOC Dashboard backend started. System-wide=%s (%d watch roots, target=%s)",
+        bridge.system_wide,
+        len(bridge.watch_paths) + len(bridge.shallow_watch_paths),
+        WATCH_DIR,
+    )
     yield
     bridge.stop()
     logger.info("SOC Dashboard backend stopped.")
@@ -237,9 +314,12 @@ async def health_check():
         "pipeline_running": bridge._running,
         "os_platform": platform.system(),
         "hostname": platform.node(),
+        "sandbox_dir": str(bridge.sandbox_dir),
         "watch_paths": bridge.watch_paths,
         "sensor_mode": bridge.sensor_mode,
-        "fanotify_mount": bridge.fanotify_mount if bridge.sensor_mode == "fanotify" else None,
+        "sensor_capabilities": bridge.sensor_capabilities.to_dict(),
+        "observer_backend": bridge.get_pipeline_stats()["stage_1"]["observer_backend"],
+        "fanotify_mount": bridge.fanotify_mount if bridge.sensor_mode in ("fanotify", "winfsp") else None,
         "vault_dir": bridge._vault_dir,
         "enforce_dry_run": bridge.enforcer.dry_run,
     }
@@ -250,7 +330,7 @@ async def health_check():
 @app.post("/api/attack")
 async def launch_attack(req: AttackRequest):
     """Launch a Stage 8 simulated ransomware attack with live Stages 2-10 integration."""
-    valid_profiles = ["lockbit", "wannacry", "blackcat"]
+    valid_profiles = ["lockbit", "wannacry", "blackcat", "intermittent", "partial", "multihop", "proctree"]
     if req.profile.lower() not in valid_profiles:
         return {"error": f"Invalid profile. Choose from: {valid_profiles}"}
     if req.num_files < 1 or req.num_files > 50:

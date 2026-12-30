@@ -43,8 +43,9 @@ from typing import Optional, Dict, Any, List, Tuple
 
 import psutil
 
-from collector.process_monitor import ProcessMonitor, ProcessRecord
 from collector.ecar_formatter import format_event, now_ms
+from collector.process_monitor import ProcessMonitor, ProcessRecord
+from collector.sensor_resolver import KERNEL_PID_SOURCES
 from collector.db_writer import DBWriter
 
 logger = logging.getLogger(__name__)
@@ -177,13 +178,24 @@ class QueueJoiner:
 
         # ── PID Resolution ───────────────────────────────────────────────────
         kernel_pid = raw.get("pid")
+        pid_source = str(raw.get("pid_source") or "").lower()
         if (
             kernel_pid is not None
             and isinstance(kernel_pid, int)
             and kernel_pid > 0
-            and raw.get("pid_source") == "fanotify"
+            and pid_source in KERNEL_PID_SOURCES
         ):
+            if sys.platform == "win32" and kernel_pid <= 4 and pid_source == "etw":
+                return None
             record = self._resolve_kernel_pid(kernel_pid)
+            raw_ppid = raw.get("parent_pid")
+            if (
+                record is not None
+                and isinstance(raw_ppid, int)
+                and raw_ppid > 0
+                and getattr(record, "ppid", -1) <= 0
+            ):
+                record.ppid = raw_ppid
         else:
             record = self._resolve_pid(file_path, is_directory=is_directory)
 
@@ -321,7 +333,7 @@ class QueueJoiner:
         is_dir_op = is_directory or ("new folder" in target_norm) or (not os.path.splitext(target_norm)[1])
 
         BACKGROUND_HELPERS = (
-            'antigravity ide.exe', 'antigravity.exe', 'language_server_windows_x64.exe', 'code.exe',
+            'antigravity ide.exe', 'antigravity.exe', 'agy.exe', 'language_server_windows_x64.exe', 'code.exe',
             'onedrive.exe', 'brave.exe', 'chrome.exe', 'msedge.exe', 'msedgewebview2.exe',
             'antigravity', 'language_server_linux_x64', 'code', 'chrome', 'brave', 'firefox',
         )
@@ -330,9 +342,11 @@ class QueueJoiner:
             'bash', 'sh', 'zsh', 'fish', 'dash', 'gnome-terminal-server', 'konsole', 'xfce4-terminal',
         )
         SKIP_PREFIXES = (
-            'svchost', 'csrss', 'smss', 'services', 'lsass', 'system', 'conhost',
-            'fontdrvhost', 'searchhost', 'taskhostw', 'backgroundtaskhost',
-            'runtimebroker', 'sihost', 'dllhost', 'smartscreen', 'compattelrunner'
+            'svchost', 'csrss', 'smss', 'services', 'lsass', 'lsaiso', 'system',
+            'registry', 'memcompression', 'vmmem', 'wininit', 'winlogon', 'dwm',
+            'conhost', 'fontdrvhost', 'searchhost', 'searchindexer', 'searchprotocolhost',
+            'taskhostw', 'backgroundtaskhost', 'runtimebroker', 'sihost', 'dllhost',
+            'smartscreen', 'compattelrunner'
         )
 
         candidates: List[Tuple[float, ProcessRecord, List[str]]] = []
@@ -345,31 +359,46 @@ class QueueJoiner:
         else:
             all_records = self._pm.all_alive()
 
-        # Live scan fallback for newly spawned processes (< 5s age) not yet in registry
+        # Live scan fallback for newly spawned processes (< 5s age) not yet in registry,
+        # rate-limited to every 0.5s so fallback mode doesn't stall on 300+ OS processes per event.
         known_pids = {r.pid for r in all_records}
-        live_recent_records = []
-        try:
-            for p in psutil.process_iter(['pid', 'name', 'exe', 'cmdline', 'create_time', 'ppid']):
-                try:
-                    pid = p.info['pid']
-                    if pid <= 4 or pid == my_pid or pid in known_pids:
-                        continue
-                    c_time = p.info.get('create_time', 0)
-                    if (now - c_time) < 5.0:
-                        name = p.info.get('name') or "UNKNOWN"
-                        exe  = p.info.get('exe') or ""
-                        cmd  = p.info.get('cmdline') or []
-                        ppid = p.info.get('ppid', -1)
-                        rec  = ProcessRecord(
-                            pid=pid, name=name, exe=exe, ppid=ppid,
-                            create_time=c_time, cmdline=cmd, sha256="PENDING",
-                            alive=True
-                        )
-                        live_recent_records.append(rec)
-                except Exception:
-                    pass
-        except Exception:
-            pass
+        cached_live = getattr(self, "_live_scan_cache", None)
+        if cached_live is not None and (now - cached_live[0]) < 0.5:
+            live_recent_records = [r for r in cached_live[1] if r.pid not in known_pids]
+        else:
+            live_recent_records = []
+            try:
+                for p in psutil.process_iter(['pid', 'name', 'create_time']):
+                    try:
+                        pid = p.info['pid']
+                        if pid <= 4 or pid == my_pid or pid in known_pids:
+                            continue
+                        c_time = p.info.get('create_time') or 0.0
+                        if (now - c_time) < 5.0:
+                            name = p.info.get('name') or "UNKNOWN"
+                            try:
+                                exe = p.exe() or ""
+                            except Exception:
+                                exe = ""
+                            try:
+                                cmd = p.cmdline() or []
+                            except Exception:
+                                cmd = []
+                            try:
+                                ppid = p.ppid()
+                            except Exception:
+                                ppid = -1
+                            rec = ProcessRecord(
+                                pid=pid, name=name, exe=exe, ppid=ppid,
+                                create_time=c_time, cmdline=cmd, sha256="PENDING",
+                                alive=True
+                            )
+                            live_recent_records.append(rec)
+                    except Exception:
+                        pass
+            except Exception:
+                pass
+            self._live_scan_cache = (now, list(live_recent_records))
 
         combined_records = list(all_records) + live_recent_records
 
@@ -418,8 +447,8 @@ class QueueJoiner:
                     score += max(20.0, 80.0 - (age * 4.0))
                     reasons.append(f"RECENT_SPAWN({age:.1f}s)")
 
-                # Signal D: Working Directory Match (if process is alive)
-                if rec.alive:
+                # Signal D: Working Directory Match (only check active/recent candidates to avoid 300-process Win32 stalls)
+                if rec.alive and (score > 0 or rec.dw_bytes > 0 or age < 15.0 or (fg_pid and pid == fg_pid)):
                     try:
                         proc = psutil.Process(pid)
                         cwd = normalize_path(proc.cwd())
@@ -451,7 +480,7 @@ class QueueJoiner:
 
                 # Signal H: Background IDE & Sync Deprioritization
                 if name in BACKGROUND_HELPERS:
-                    if any(user_dir in target_norm for user_dir in ('downloads', 'desktop', 'documents')):
+                    if any(user_dir in target_norm for user_dir in ('downloads', 'desktop', 'documents', 'ards_s12_')):
                         if "CMDLINE_EXACT" not in reasons:
                             score -= 120.0
                             reasons.append("BACKGROUND_APP_PENALTY")

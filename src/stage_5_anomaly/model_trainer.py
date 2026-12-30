@@ -65,9 +65,9 @@ class ModelTrainer:
         self,
         if_n_estimators: int = 200,
         if_contamination: float = 0.05,
-        if_max_features: float = 0.8,
+        if_max_features: float = 1.0,
         svm_kernel: str = "rbf",
-        svm_nu: float = 0.1,
+        svm_nu: float = 0.05,
         svm_gamma: str = "scale",
         random_state: int = 42,
     ) -> None:
@@ -79,9 +79,10 @@ class ModelTrainer:
         self.svm_gamma = svm_gamma
         self.random_state = random_state
 
-        # Trained models (populated after train)
+        # Trained models & benign calibration (populated after train)
         self.isolation_forest = None
         self.one_class_svm = None
+        self.calibration: Dict[str, Any] = {}
 
         # Training metrics
         self.training_time_sec: float = 0.0
@@ -138,12 +139,57 @@ class ModelTrainer:
         )
         self.one_class_svm.fit(X_train_goodware)
 
+        # Fit strictly on benign decision scores (zero test-set leakage)
+        self.calibration = self._fit_benign_calibration(X_train_goodware)
+
         self.training_time_sec = time.time() - t_start
 
         logger.info(
             "[Stage5-Trainer] Training completed in %.2f seconds",
             self.training_time_sec,
         )
+
+    def _fit_benign_calibration(self, X_goodware: np.ndarray) -> Dict[str, Any]:
+        """
+        Compute conformal percentile logistic calibration strictly from benign
+        training decision scores (zero test-set leakage).
+
+        Anchors the benign median near SAFE (~0.12) and the benign 99th
+        percentile at 0.45 (safely inside WATCH < 0.50), while outliers
+        above the boundary climb cleanly through SUSPECT (>=0.50) to CRITICAL.
+        """
+        if_raw = -self.isolation_forest.decision_function(X_goodware)
+        svm_raw = -self.one_class_svm.decision_function(X_goodware)
+
+        def _fit_one(raw: np.ndarray, min_spread: float, max_scale: float) -> tuple[float, float, float]:
+            if len(raw) == 0:
+                return 0.0, 5.0, 0.0
+            p50 = float(np.percentile(raw, 50))
+            p95 = float(np.percentile(raw, 95))
+            p99 = float(np.percentile(raw, 99))
+            spread = max(p99 - p50, min_spread)
+            # logit(0.45) - logit(0.12) = -0.20067 - (-1.99243) = 1.79176
+            scale = float(min(max_scale, max(2.5, 1.79176 / spread)))
+            # Solve (p99 - offset) * scale = logit(0.45) = -0.20067
+            offset = float(p99 + (0.20067 / scale))
+            return offset, scale, p95
+
+        if_offset, if_scale, if_p95 = _fit_one(if_raw, min_spread=0.10, max_scale=12.0)
+        svm_offset, svm_scale, svm_p95 = _fit_one(svm_raw, min_spread=0.12, max_scale=10.0)
+
+        return {
+            "if_offset": if_offset,
+            "if_scale": if_scale,
+            "svm_offset": svm_offset,
+            "svm_scale": svm_scale,
+            "if_raw_p95": if_p95,
+            "svm_raw_p95": svm_p95,
+        }
+
+    @staticmethod
+    def _sigmoid_calibrate(raw_scores: np.ndarray, offset: float, scale: float) -> np.ndarray:
+        z = np.clip((raw_scores - offset) * scale, -30.0, 30.0)
+        return 1.0 / (1.0 + np.exp(-z))
 
     def evaluate(
         self,
@@ -189,6 +235,23 @@ class ModelTrainer:
             raise RuntimeError("Models not trained. Call train() first.")
 
         if fusion_weights is None:
+            try:
+                import yaml
+                cfg_path = os.path.join(
+                    os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
+                    "config.yaml",
+                )
+                if os.path.isfile(cfg_path):
+                    with open(cfg_path, "r", encoding="utf-8") as cf:
+                        cfg = yaml.safe_load(cf) or {}
+                    fw = (cfg.get("stage_5") or {}).get("fusion_weights") or {}
+                    fusion_weights = (
+                        float(fw.get("isolation_forest", 0.6)),
+                        float(fw.get("one_class_svm", 0.4)),
+                    )
+            except Exception:
+                pass
+        if fusion_weights is None:
             fusion_weights = (0.6, 0.4)
 
         w_if, w_svm = fusion_weights
@@ -202,19 +265,27 @@ class ModelTrainer:
         if_anomaly = (if_pred == -1).astype(int)
         svm_anomaly = (svm_pred == -1).astype(int)
 
-        # ── Compute anomaly scores for fusion ────────────────────────────
-        if_scores = self._normalize_scores(
-            -self.isolation_forest.decision_function(X_test)
-        )
-        svm_scores = self._normalize_scores(
-            -self.one_class_svm.decision_function(X_test)
-        )
+        # ── Compute anomaly scores using benign-anchored calibration ─────
+        if_raw = -self.isolation_forest.decision_function(X_test)
+        svm_raw = -self.one_class_svm.decision_function(X_test)
 
-        # Fused anomaly score
+        cal = getattr(self, "calibration", None)
+        if isinstance(cal, dict) and "if_offset" in cal:
+            if_scores = self._sigmoid_calibrate(
+                if_raw, float(cal["if_offset"]), float(cal["if_scale"])
+            )
+            svm_scores = self._sigmoid_calibrate(
+                svm_raw, float(cal["svm_offset"]), float(cal["svm_scale"])
+            )
+        else:
+            if_scores = self._normalize_scores(if_raw)
+            svm_scores = self._normalize_scores(svm_raw)
+
+        # Fused anomaly score (no test-set min/max scaling leakage)
         fused_scores = w_if * if_scores + w_svm * svm_scores
 
-        # Fused binary prediction: threshold at 0.5
-        fused_pred = (fused_scores >= 0.5).astype(int)
+        # Fused binary prediction: threshold at runtime WATCH/SUSPECT boundary (0.50)
+        fused_pred = (fused_scores >= 0.50).astype(int)
 
         # ── Compute metrics ──────────────────────────────────────────────
         metrics = {
@@ -293,8 +364,15 @@ class ModelTrainer:
             logger.info("[Stage5-Trainer] Saved One-Class SVM to: %s", svm_path)
 
         # Save training metadata
+        try:
+            import sklearn
+            sk_ver = getattr(sklearn, "__version__", "unknown")
+        except Exception:
+            sk_ver = "unknown"
+
         metadata = {
             "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S"),
+            "sklearn_version": sk_ver,
             "training_time_sec": self.training_time_sec,
             "hyperparameters": {
                 "isolation_forest": {
@@ -308,6 +386,7 @@ class ModelTrainer:
                     "gamma": str(self.svm_gamma),
                 },
             },
+            "calibration": getattr(self, "calibration", {}),
             "evaluation_metrics": self.evaluation_metrics,
         }
 
@@ -345,6 +424,7 @@ class ModelTrainer:
                 meta = json.load(f)
             self.training_time_sec = meta.get("training_time_sec", 0.0)
             self.evaluation_metrics = meta.get("evaluation_metrics", {})
+            self.calibration = meta.get("calibration", {})
 
     @staticmethod
     def _normalize_scores(scores: np.ndarray) -> np.ndarray:

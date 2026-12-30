@@ -8,9 +8,16 @@
 # File Monitor settings
 # -----------------------------------------------------------
 monitor:
-  sensor: "inotify"        # inotify (userspace) | fanotify (kernel FAN_OPEN_PERM)
+  sensor: "auto"           # auto | fanotify | winfsp | etw | inotify (watchdog)
   fanotify_mount: "/mnt/user_home"
   fanotify_sync_perm: true # Synchronous pre-open vault snapshot & FAN_DENY gate
+  etw_session_name: "ARDS_ETW_FileMonitor"
+  etw_coalesce_ms: 50
+  winfsp_mount: "Z:"       # Protected WinFsp drive/dir (e.g. Z:)
+  winfsp_backing_dir: "C:/Users/Gajula Eshwarnath/AppData/Local/ards_winfsp_backing" # Backing NTFS folder for WinFsp passthrough proxy
+  winfsp_sync_perm: true   # Synchronous pre-write hold & vault snapshot
+  enable_companion_etw: true # Run ETW system-wide alongside WinFsp mount when Admin
+  fallback_buffer_bytes: 2097152 # 2 MB ReadDirectoryChangesW fallback buffer on Windows
   paths:
     - "~/Downloads"
     - "~/Documents"
@@ -82,11 +89,11 @@ stage_5:
   isolation_forest:
     n_estimators: 200          # Number of trees
     contamination: 0.05        # Expected outlier fraction in training data
-    max_features: 0.8          # Feature fraction per tree
+    max_features: 1.0          # Feature fraction per tree
     random_state: 42           # Reproducibility seed
   one_class_svm:
     kernel: "rbf"              # RBF kernel for non-linear boundary
-    nu: 0.1                    # Upper bound on training errors
+    nu: 0.05                   # Upper bound on training errors
     gamma: "scale"             # Kernel coefficient (1 / (n_features * X.var()))
   fusion_weights:
     isolation_forest: 0.6      # Weight for IF in DAC-OCF fusion

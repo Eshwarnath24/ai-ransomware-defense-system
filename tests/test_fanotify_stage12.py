@@ -112,6 +112,7 @@ for line in sys.stdin:
 # ── 1. C Binary & CLI Tests ──────────────────────────────────────────────
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="fanotify C binary is Linux-only")
 def test_fanotify_c_binary_compiled_and_help():
     assert SENSOR_BIN.is_file(), f"Compiled binary missing: {SENSOR_BIN}"
     res = subprocess.run(
@@ -373,3 +374,36 @@ def test_stage12_full_runner_outputs(tmp_path):
     assert (out_dir / "figures" / "sensor_recovery_comparison.svg").is_file()
     assert (out_dir / "figures" / "param_ablation_heatmap.svg").is_file()
     assert (out_dir / "figures" / "latency_vs_f1.svg").is_file()
+
+
+def test_dynamic_multi_os_sensor_and_containment_selection(tmp_path):
+    """
+    Verify dynamic multi-OS sensor selection & host-native containment:
+      - On non-Linux (Windows) or unprivileged Linux without mount, 'auto' and
+        'fanotify' (with fallback) cleanly resolve to 'inotify' (watchdog).
+      - PipelineBridge enables real OS containment on both Windows & Linux
+        unless ARDS_DRY_RUN=1 is explicitly set.
+    """
+    from collector.fanotify_monitor import resolve_sensor_mode
+
+    assert resolve_sensor_mode("inotify") == "inotify"
+    if sys.platform != "linux":
+        assert resolve_sensor_mode("auto") == "inotify"
+        assert resolve_sensor_mode("fanotify", allow_fallback=True) == "inotify"
+    else:
+        assert resolve_sensor_mode("auto", mount_path=str(tmp_path / "nonexistent")) == "inotify"
+
+    ws = MagicMock()
+    ws.client_count = 0
+    bridge = PipelineBridge(
+        watch_paths=[str(tmp_path)],
+        ws_manager=ws,
+        sandbox_dir=tmp_path,
+        sensor="auto",
+        vault_dir=str(tmp_path / "vault"),
+    )
+    assert bridge.sensor_mode in ("inotify", "fanotify")
+    assert bridge.enforcer.dry_run is False
+    assert bridge.containment_engine.freezer.dry_run is False
+    stats = bridge.get_pipeline_stats()
+    assert "observer_backend" in stats["stage_1"]

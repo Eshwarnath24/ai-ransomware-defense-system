@@ -25,6 +25,7 @@ Safety:
 
 import logging
 import os
+import sys
 import threading
 import time
 from dataclasses import dataclass, field
@@ -239,7 +240,12 @@ class Enforcer:
             if pid > 0:
                 self.arm(pid)
 
-    def before_write(self, path: str, pid: int) -> Optional[JournalEntry]:
+    def before_write(
+        self,
+        path: str,
+        pid: int,
+        protected_pids: Optional[Sequence[int]] = None,
+    ) -> Optional[JournalEntry]:
         """
         Snapshot *path* before it is overwritten by *pid*.
 
@@ -253,15 +259,20 @@ class Enforcer:
             self.unjournaled_writes += 1
             return None
 
-        return self.vault.snapshot(path, pid)
+        return self.vault.snapshot(path, pid, protected_pids=protected_pids)
 
     def capture_baseline(self, path: str) -> Optional[JournalEntry]:
         """Snapshot a clean file into the baseline vault (PID 0)."""
         return self.vault.snapshot_baseline(path)
 
-    def bind_baseline(self, path: str, pid: int) -> Optional[JournalEntry]:
+    def bind_baseline(
+        self,
+        path: str,
+        pid: int,
+        protected_pids: Optional[Sequence[int]] = None,
+    ) -> Optional[JournalEntry]:
         """Bind a clean baseline pre-image to *pid* (first-copy-wins)."""
-        return self.vault.bind_baseline(path, pid)
+        return self.vault.bind_baseline(path, pid, protected_pids=protected_pids)
 
     def note_rename(self, pid: int, old: str, new: str) -> None:
         """Forward a rename event to the vault."""
@@ -303,7 +314,20 @@ class Enforcer:
             )
 
         freeze_result = getattr(record, "freeze_result", None)
-        if freeze_result is None or not getattr(freeze_result, "success", False):
+        freeze_ok = freeze_result is not None and bool(getattr(freeze_result, "success", False))
+        freeze_err = str(getattr(freeze_result, "error", "") or "").lower()
+        already_exited = freeze_result is not None and (
+            "does not exist" in freeze_err
+            or "already terminated" in freeze_err
+            or "0xc000010a" in freeze_err  # Windows STATUS_PROCESS_IS_TERMINATING
+        )
+        if not freeze_ok and not already_exited and freeze_result is not None and "permission denied" in freeze_err:
+            try:
+                import psutil as _ps_chk
+                already_exited = not _ps_chk.pid_exists(pid)
+            except Exception:
+                pass
+        if not freeze_ok and not already_exited:
             logger.debug("[Enforcer] Skipping enforcement: freeze unsuccessful for PID=%d", pid)
             return EnforcementRecord(
                 pid=pid,
@@ -371,13 +395,19 @@ class Enforcer:
     #   resolve
     # ------------------------------------------------------------------
 
-    def resolve(self, pid: int, verdict: Verdict) -> ResolutionResult:
+    def resolve(
+        self,
+        pid: int,
+        verdict: Verdict,
+        related_pids: Optional[Sequence[int]] = None,
+    ) -> ResolutionResult:
         """
         Resolve a pending enforcement for *pid*.
 
         MALICIOUS:
-            1. SIGKILL the process.
-            2. Rollback files from the vault.
+            1. SIGKILL the process (and any safe-guarded *related_pids* in
+               the same malicious process tree).
+            2. Rollback files from the vault across *pid* and *related_pids*.
             3. Keep ACL revocations active (quarantine).
 
         FALSE_POSITIVE:
@@ -419,7 +449,7 @@ class Enforcer:
             )
 
         if verdict == Verdict.MALICIOUS:
-            result = self._resolve_malicious(pid, record)
+            result = self._resolve_malicious(pid, record, related_pids=related_pids)
         else:
             result = self._resolve_false_positive(pid, record)
 
@@ -432,22 +462,45 @@ class Enforcer:
         return result
 
     def _resolve_malicious(
-        self, pid: int, record: EnforcementRecord,
+        self,
+        pid: int,
+        record: EnforcementRecord,
+        related_pids: Optional[Sequence[int]] = None,
     ) -> ResolutionResult:
-        """MALICIOUS: kill → rollback → keep ACLs."""
+        """MALICIOUS: kill → rollback (including related multi-hop PIDs) → keep ACLs."""
         result = ResolutionResult(pid=pid)
         result.steps = []
+        min_sys_pid = 4 if sys.platform == "win32" else 1
+        own_pid = os.getpid()
+        parent_pid = os.getppid()
+        extra_pids: List[int] = []
+        seen_pids = {pid}
+        for rpid in related_pids or ():
+            try:
+                rp = int(rpid)
+            except (TypeError, ValueError):
+                continue
+            if rp in seen_pids or rp <= min_sys_pid or rp == own_pid or rp == parent_pid:
+                continue
+            seen_pids.add(rp)
+            extra_pids.append(rp)
 
-        # 1. Terminate
+        # 1. Terminate root + any descendant/related tree PIDs
         term_result = self.terminator.terminate(pid, reason="MALICIOUS_confirmed")
         result.terminate_result = term_result
         result.steps.append(
             f"terminate: success={term_result.success}"
             + (f" error={term_result.error}" if term_result.error else "")
         )
+        for rp in extra_pids:
+            sub_term = self.terminator.terminate(rp, reason=f"MALICIOUS_tree_member_of_{pid}")
+            result.steps.append(
+                f"terminate_related[{rp}]: success={sub_term.success}"
+                + (f" error={sub_term.error}" if sub_term.error else "")
+            )
         # A failed kill must NOT skip the rollback
 
-        # 2. Rollback
+        # 2. Rollback root + related PIDs sharing this attack tree
         rollback_engine = RollbackEngine(
             vault=self.vault,
             acl=self.acl,
@@ -455,6 +508,20 @@ class Enforcer:
             allowed_roots=self.allowed_roots,
         )
         rollback_report = rollback_engine.rollback(pid)
+        for rp in extra_pids:
+            if not self.vault.entries(rp):
+                continue
+            sub_report = rollback_engine.rollback(rp)
+            rollback_report.results.extend(sub_report.results)
+            rollback_report.total += sub_report.total
+            rollback_report.restored += sub_report.restored
+            rollback_report.failed += sub_report.failed
+            rollback_report.deleted_artifacts += sub_report.deleted_artifacts
+            rollback_report.duration_ms += sub_report.duration_ms
+            result.steps.append(
+                f"rollback_related[{rp}]: {sub_report.restored}/{sub_report.total} restored, "
+                f"zero_loss={sub_report.zero_loss}"
+            )
         result.rollback_report = rollback_report
         result.steps.append(
             f"rollback: {rollback_report.restored}/{rollback_report.total} restored, "
@@ -464,12 +531,16 @@ class Enforcer:
         # 3. Keep ACL revocations active (per architecture doc)
         result.steps.append("acl: revocations kept active (quarantine)")
 
-        # Update state
+        # Update state (root + any tracked related pending records)
         with self._lock:
             record.state = EnforcementState.RESOLVED_MALICIOUS
+            for rp in extra_pids:
+                rec_rp = self._records.get(rp)
+                if rec_rp is not None and rec_rp.state == EnforcementState.PENDING_RESOLUTION:
+                    rec_rp.state = EnforcementState.RESOLVED_MALICIOUS
 
         result.success = True
-        logger.info("[Enforcer] RESOLVED PID=%d as MALICIOUS", pid)
+        logger.info("[Enforcer] RESOLVED PID=%d (+%d related) as MALICIOUS", pid, len(extra_pids))
         return result
 
     def _resolve_false_positive(

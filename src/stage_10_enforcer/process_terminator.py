@@ -8,7 +8,7 @@ malicious processes.  Defaults to dry_run=True — no real signal is sent
 unless explicitly overridden.
 
 Safety guards:
-  - Refuses pid <= 1 (init / System Idle).
+  - Refuses pid <= 1 (POSIX init/kernel) or pid <= 4 (Windows Idle/System).
   - Refuses to kill the current process or its parent.
   - PID-reuse detection via create_time comparison when register() was
     called first.
@@ -89,7 +89,8 @@ class ProcessTerminator:
         t_start = time.perf_counter()
 
         # ── Safety guards ──────────────────────────────────────────
-        if pid <= 1:
+        min_sys_pid = 4 if sys.platform == "win32" else 1
+        if pid <= min_sys_pid:
             self.total_refused += 1
             return TerminateResult(
                 pid=pid, success=False, dry_run=self.dry_run,
@@ -152,7 +153,14 @@ class ProcessTerminator:
         try:
             if sys.platform == "win32":
                 if psutil is not None:
-                    psutil.Process(pid).kill()
+                    proc = psutil.Process(pid)
+                    proc.kill()
+                    # Wait briefly so Windows finishes tearing down open file handles
+                    # before RollbackEngine performs os.replace()/os.unlink().
+                    try:
+                        proc.wait(timeout=1.5)
+                    except (psutil.TimeoutExpired, psutil.NoSuchProcess, psutil.AccessDenied):
+                        pass
                 else:
                     os.kill(pid, signal.SIGTERM)
             else:

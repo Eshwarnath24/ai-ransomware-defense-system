@@ -791,3 +791,72 @@ class TestIntegration:
         stats = containment.get_stats()
         assert stats["total_containments"] == 1
         assert stats["currently_frozen"] == 1
+
+    def test_real_os_freeze_and_release_subprocess(self, tmp_path):
+        """
+        Real OS-level freeze and release (NtSuspendProcess on Windows,
+        SIGSTOP on Linux/POSIX) must genuinely halt and resume a subprocess.
+        """
+        import subprocess
+        import sys
+
+        counter_file = tmp_path / "counter.txt"
+        proc = subprocess.Popen([
+            sys.executable,
+            "-c",
+            (
+                "import pathlib, time, sys\n"
+                "p = pathlib.Path(sys.argv[1])\n"
+                "i = 0\n"
+                "while True:\n"
+                "    i += 1\n"
+                "    with p.open('a', encoding='utf-8') as f:\n"
+                "        f.write(f'{i}\\n')\n"
+                "        f.flush()\n"
+                "    time.sleep(0.03)\n"
+            ),
+            str(counter_file),
+        ])
+        freezer = ProcessFreezer(dry_run=False)
+        try:
+            def _line_count() -> int:
+                if not counter_file.exists():
+                    return 0
+                lines = [ln for ln in counter_file.read_text(encoding="utf-8").splitlines() if ln.strip()]
+                return len(lines)
+
+            # Wait until child writes initial counter lines
+            deadline = time.time() + 3.0
+            while _line_count() < 2 and time.time() < deadline:
+                time.sleep(0.02)
+            assert _line_count() >= 2, "Child process did not start writing"
+
+            res_freeze = freezer.freeze(proc.pid, reason="multi_os_real_freeze_test")
+            assert res_freeze.success is True, f"Real freeze failed: {res_freeze.error}"
+            assert freezer.get_state(proc.pid) == ContainmentState.FROZEN
+
+            time.sleep(0.05)
+            frozen_val_1 = _line_count()
+            time.sleep(0.25)
+            frozen_val_2 = _line_count()
+            assert frozen_val_1 == frozen_val_2, (
+                f"Process kept writing while frozen: {frozen_val_1} -> {frozen_val_2}"
+            )
+
+            res_release = freezer.release(proc.pid, reason="false_positive_resume")
+            assert res_release.success is True, f"Real release failed: {res_release.error}"
+            assert freezer.get_state(proc.pid) == ContainmentState.RELEASED
+
+            deadline = time.time() + 2.0
+            resumed_val = frozen_val_2
+            while time.time() < deadline:
+                resumed_val = _line_count()
+                if resumed_val > frozen_val_2:
+                    break
+                time.sleep(0.03)
+            assert resumed_val > frozen_val_2, "Process did not resume writing after release"
+        finally:
+            if freezer.get_state(proc.pid) == ContainmentState.FROZEN:
+                freezer.release(proc.pid, reason="cleanup")
+            proc.kill()
+            proc.wait(timeout=3.0)

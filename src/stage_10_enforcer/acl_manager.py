@@ -152,6 +152,14 @@ class WindowsACLBackend:
                 ["icacls", path, "/deny", f"{self._user}:(W,WD,AD)"],
                 capture_output=True, check=True, timeout=10,
             )
+            # Also set FILE_ATTRIBUTE_READONLY via chmod so unprivileged / standard Windows
+            # user sessions immediately block file writes even when NTFS inheritance overrides deny ACEs.
+            try:
+                current = os.lstat(path).st_mode
+                write_bits = stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH
+                os.chmod(path, current & ~write_bits)
+            except OSError:
+                pass
             return True
         except (subprocess.CalledProcessError, FileNotFoundError, OSError) as exc:
             logger.warning("[ACL-Windows] revoke_write failed for %s: %s", path, exc)
@@ -159,6 +167,10 @@ class WindowsACLBackend:
 
     def restore(self, path: str, original: int) -> bool:
         try:
+            try:
+                os.chmod(path, original)
+            except OSError:
+                pass
             subprocess.run(
                 ["icacls", path, "/remove:d", self._user],
                 capture_output=True, check=True, timeout=10,

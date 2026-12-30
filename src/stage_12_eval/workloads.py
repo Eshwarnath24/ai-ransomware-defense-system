@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Dict, List, Optional
 
 RANSOMWARE_WORKLOADS = ("lockbit", "wannacry", "blackcat")
+EVASIVE_WORKLOADS = ("intermittent", "multihop")
 BENIGN_WORKLOADS = (
     "benign_unlisted_gzip",
     "benign_unlisted_zip",
@@ -160,13 +161,27 @@ def execute_ransomware_step(
     file_path: Path,
     profile_ext: str,
     seed_byte: int,
+    partial_block_bytes: int = 0,
+    partial_stride_bytes: int = 0,
 ) -> Path:
     """
-    Mutate a single sandbox file in place with high-entropy pseudo-ciphertext
-    and rename it with *profile_ext* — matching LockBit / WannaCry / BlackCat I/O.
+    Mutate a single sandbox file in place (full ciphertext overwrite or
+    intermittent stripe encryption) and rename it with *profile_ext*.
     """
-    raw_len = max(2048, file_path.stat().st_size if file_path.exists() else 2048)
-    cipher = os.urandom(raw_len)
+    raw_orig = file_path.read_bytes() if file_path.exists() else b""
+    raw_len = max(2048, len(raw_orig) if raw_orig else 2048)
+    if partial_block_bytes > 0 and partial_stride_bytes > 0 and raw_orig:
+        buf = bytearray(raw_orig.ljust(raw_len, b"\x00"))
+        blk = min(partial_block_bytes, len(buf))
+        stride = max(blk + 1, partial_stride_bytes)
+        pos = min(1024, max(0, len(buf) - blk))
+        while pos < len(buf):
+            end = min(len(buf), pos + blk)
+            buf[pos:end] = os.urandom(end - pos)
+            pos += stride
+        cipher = bytes(buf)
+    else:
+        cipher = os.urandom(raw_len)
     file_path.write_bytes(cipher)
     dest = Path(f"{file_path}{profile_ext}")
     file_path.rename(dest)

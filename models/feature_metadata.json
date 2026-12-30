@@ -9,7 +9,7 @@
     "branching_n"
   ],
   "n_features": 7,
-  "n_samples": 8054,
-  "n_goodware": 4000,
-  "n_ransomware": 4054
+  "n_samples": 1005,
+  "n_goodware": 525,
+  "n_ransomware": 480
 }

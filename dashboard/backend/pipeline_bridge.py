@@ -38,8 +38,11 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from collector.file_monitor import FileMonitor
-from collector.fanotify_monitor import FanotifyMonitor
+from collector.file_monitor import FileMonitor, is_exempt_os_path
+from collector.fanotify_monitor import FanotifyMonitor, resolve_sensor_mode
+from collector.sensor_resolver import capabilities_for_mode, check_etw_capability
+from collector.etw_monitor import ETWMonitor
+from collector.winfsp_monitor import WinFspMonitor
 from collector.process_monitor import ProcessMonitor
 from collector.queue_joiner import QueueJoiner
 from lineage.rarity_engine import RarityEngine
@@ -91,14 +94,24 @@ class PipelineBridge:
         fanotify_sync_perm: bool = True,
         sensor_cmd: Optional[List[str]] = None,
         vault_dir: Optional[str] = None,
+        shallow_watch_paths: Optional[List[str]] = None,
+        exempt_os_paths: bool = False,
+        system_wide: bool = False,
+        winfsp_backing_dir: Optional[str] = None,
+        etw_session_name: str = "ARDS_ETW_FileMonitor",
+        enable_companion_etw: bool = False,
+        fallback_buffer_bytes: int = 2 * 1024 * 1024,
     ):
         self.ws_manager = ws_manager
         self.watch_paths = watch_paths
+        self.shallow_watch_paths = shallow_watch_paths or []
+        self.exempt_os_paths = exempt_os_paths
+        self.system_wide = system_wide
         if sandbox_dir is not None:
             self.sandbox_dir = sandbox_dir.resolve()
         else:
             try:
-                self.sandbox_dir = (Path.home() / "Downloads" / "ards_sandbox").resolve()
+                self.sandbox_dir = (Path.home() / "Downloads").resolve()
                 self.sandbox_dir.mkdir(parents=True, exist_ok=True)
             except (PermissionError, OSError):
                 self.sandbox_dir = (PROJECT_ROOT / "monitored_test_dir").resolve()
@@ -127,10 +140,12 @@ class PipelineBridge:
         # ── Stage 7: Trust State Evolution ──
         self.trust_evolution = TrustEvolution()
 
-        # ── Stage 9 & 10: Real OS Containment on Linux VM ──
-        # On POSIX (Linux VM), dry_run=False executes real SIGSTOP/SIGCONT/SIGKILL
-        # and real chmod write-ACL revocations strictly within allowed_roots.
-        enforce_dry_run = (sys.platform == "win32")
+        # ── Stage 9 & 10: Real OS Containment (Windows & Linux) ──
+        # Executes real kernel freeze (SIGSTOP on POSIX / NtSuspendProcess on Windows),
+        # real process termination (SIGKILL / TerminateProcess), and real ACL write-locks
+        # strictly within allowed_roots, unless ARDS_DRY_RUN=1 is explicitly set.
+        _dry_env = os.environ.get("ARDS_DRY_RUN", "").strip().lower()
+        enforce_dry_run = _dry_env in ("1", "true", "yes")
         self.containment_engine = ContainmentEngine(dry_run=enforce_dry_run)
 
         # Visible deterministic vault directory (explicit override, config.yaml, or project root)
@@ -144,18 +159,56 @@ class PipelineBridge:
             raw_vault = Path(s10_cfg.vault_dir) if s10_cfg.vault_dir else (PROJECT_ROOT / "mitigation_vault")
             vault_path = raw_vault if raw_vault.is_absolute() else (PROJECT_ROOT / raw_vault)
         self._vault_dir = str(vault_path.resolve())
-        self.vault = JournalVault(vault_dir=self._vault_dir)
-        self.sensor_mode = (sensor or "inotify").strip().lower()
-        if self.sensor_mode not in ("inotify", "fanotify"):
+        self.vault = JournalVault(
+            vault_dir=self._vault_dir,
+            evict_under_pressure=True,
+        )
+        raw_sensor = (sensor or "auto").strip().lower()
+        if raw_sensor not in ("auto", "inotify", "watchdog", "fanotify", "winfsp", "etw", "minifilter"):
             raise ValueError(f"Unsupported sensor mode: {sensor}")
+        if raw_sensor == "watchdog":
+            raw_sensor = "inotify"
+
         self.fanotify_mount = str(
             Path(fanotify_mount or self.sandbox_dir).expanduser().resolve()
         )
+        self.winfsp_mount = str(fanotify_mount) if raw_sensor == "winfsp" and fanotify_mount else ""
+        self.winfsp_backing_dir = (
+            str(Path(winfsp_backing_dir).expanduser().resolve())
+            if winfsp_backing_dir
+            else str(self.sandbox_dir)
+        )
+        self.etw_session_name = etw_session_name
+        self.enable_companion_etw = bool(enable_companion_etw)
+
+        # Preserve explicit test sensor_cmd overrides for unit tests
+        if raw_sensor in ("fanotify", "winfsp", "etw") and sensor_cmd is not None:
+            self.sensor_mode = raw_sensor
+        else:
+            self.sensor_mode = resolve_sensor_mode(
+                raw_sensor,
+                mount_path=self.fanotify_mount,
+                winfsp_mount=self.winfsp_mount or None,
+                winfsp_backing_dir=winfsp_backing_dir,
+                allow_fallback=True,
+            )
+        self.sensor_capabilities = capabilities_for_mode(self.sensor_mode)
         self.fanotify_sync_perm = bool(fanotify_sync_perm)
 
-        allowed_roots = [str(self.sandbox_dir)]
+        allowed_roots: List[str] = []
+        for root_candidate in [str(self.sandbox_dir), *self.watch_paths]:
+            rp = str(Path(root_candidate).expanduser().resolve())
+            if rp not in allowed_roots:
+                allowed_roots.append(rp)
+        home_dir = str(Path.home().resolve())
+        if home_dir not in allowed_roots:
+            allowed_roots.append(home_dir)
         if self.sensor_mode == "fanotify" and self.fanotify_mount not in allowed_roots:
             allowed_roots.append(self.fanotify_mount)
+        if self.sensor_mode == "winfsp":
+            for extra in (self.winfsp_mount or fanotify_mount, self.winfsp_backing_dir):
+                if extra and extra not in allowed_roots:
+                    allowed_roots.append(str(extra))
 
         self.enforcer = Enforcer(
             containment_engine=self.containment_engine,
@@ -179,6 +232,7 @@ class PipelineBridge:
 
         # ── Stage 1: Telemetry Collection ──
         self.raw_queue = queue.Queue(maxsize=10000)
+        self.companion_etw_monitor: Optional[ETWMonitor] = None
         if self.sensor_mode == "fanotify":
             self.file_monitor = FanotifyMonitor(
                 mount_path=self.fanotify_mount,
@@ -187,8 +241,35 @@ class PipelineBridge:
                 on_pre_open=self._on_fanotify_pre_open,
                 sensor_cmd=sensor_cmd,
             )
+        elif self.sensor_mode == "winfsp":
+            wfs_mount_arg = str(fanotify_mount or self.sandbox_dir)
+            self.file_monitor = WinFspMonitor(
+                mount_path=wfs_mount_arg,
+                backing_dir=self.winfsp_backing_dir,
+                sync_perm=self.fanotify_sync_perm,
+                on_pre_open=self._on_fanotify_pre_open,
+                sensor_cmd=sensor_cmd,
+            )
+            if self.enable_companion_etw and sensor_cmd is None and check_etw_capability()[0]:
+                self.companion_etw_monitor = ETWMonitor(
+                    session_name=self.etw_session_name,
+                    exempt_prefixes=[self._vault_dir, wfs_mount_arg, self.winfsp_backing_dir],
+                )
+        elif self.sensor_mode == "etw":
+            self.file_monitor = ETWMonitor(
+                session_name=self.etw_session_name,
+                exempt_prefixes=[self._vault_dir],
+                sensor_cmd=sensor_cmd,
+            )
         else:
-            self.file_monitor = FileMonitor(paths=watch_paths, recursive=True)
+            self.file_monitor = FileMonitor(
+                paths=watch_paths,
+                recursive=True,
+                shallow_paths=self.shallow_watch_paths,
+                exempt_os_paths=self.exempt_os_paths,
+                dynamic_subdir_watch=self.system_wide,
+                buffer_bytes=fallback_buffer_bytes,
+            )
         self.process_monitor = ProcessMonitor(
             poll_interval_sec=1.0, hash_timeout_sec=2.0
         )
@@ -199,6 +280,9 @@ class PipelineBridge:
         self._lock = threading.Lock()
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._running = False
+        self._stop_event = threading.Event()
+        self._janitor_thread: Optional[threading.Thread] = None
+        self._high_risk_pids: set = set()
 
         # Recent events buffer for REST API queries
         self._recent_events: List[Dict[str, Any]] = []
@@ -225,6 +309,44 @@ class PipelineBridge:
             return s_rel
         return float(fv.get("S_rel", 0.0))
 
+    def _protected_vault_pids(self) -> List[int]:
+        """Return PIDs whose vault snapshots must NEVER be evicted under pressure/TTL."""
+        with self._lock:
+            return list(
+                set(self._contained_pids.keys())
+                | set(self._pending_resolutions.keys())
+                | set(self._high_risk_pids)
+            )
+
+    def _vault_janitor_loop(self) -> None:
+        """Periodically evict expired/exited benign PID blobs from disk."""
+        import psutil
+        while not self._stop_event.wait(timeout=10.0):
+            try:
+                self.vault.evict_stale(
+                    max_age_sec=60.0,
+                    protected_pids=self._protected_vault_pids(),
+                    is_pid_alive=psutil.pid_exists,
+                    exited_grace_sec=10.0,
+                )
+            except Exception as exc:
+                logger.debug("[PipelineBridge] Vault janitor error: %s", exc)
+
+    def _canonical_enforcer_path(self, path: str) -> str:
+        """Translate virtual WinFsp mount paths (e.g. Z:\\foo) to NTFS backing paths."""
+        if not path or self.sensor_mode != "winfsp":
+            return path
+        clean = path[4:] if path.startswith("\\\\?\\") else path
+        mount = (self.winfsp_mount or self.fanotify_mount or "").rstrip("\\/")
+        backing = (self.winfsp_backing_dir or "").rstrip("\\/")
+        if mount and backing:
+            nc = os.path.normcase(clean)
+            nm = os.path.normcase(mount)
+            if nc == nm or nc.startswith(nm + os.sep) or nc.startswith(nm + "/"):
+                rel = clean[len(mount):].lstrip("\\/")
+                return str(Path(backing) / rel)
+        return clean
+
     def _on_fanotify_pre_open(self, file_path: str, pid: int) -> bool:
         """
         Synchronous Stage 10 pre-open handler for ``fanotify`` ``PRE_OPEN_PERM``.
@@ -237,28 +359,55 @@ class PipelineBridge:
             return False
         if pid <= 1 or pid == os.getpid() or pid == os.getppid():
             return True
-        if self._vault_dir and file_path.startswith(self._vault_dir):
+        enforcer_path = self._canonical_enforcer_path(file_path)
+        if self._vault_dir and (file_path.startswith(self._vault_dir) or enforcer_path.startswith(self._vault_dir)):
+            return True
+        if is_exempt_os_path(enforcer_path, exempt_os_paths=self.exempt_os_paths):
             return True
         try:
-            if os.path.isfile(file_path):
-                self.enforcer.before_write(file_path, pid)
+            if os.path.isfile(enforcer_path):
+                self.enforcer.before_write(
+                    enforcer_path,
+                    pid,
+                    protected_pids=self._protected_vault_pids(),
+                )
         except Exception as exc:
             logger.debug("[PipelineBridge] pre-open snapshot skipped for %s: %s", file_path, exc)
         return True
 
     def _seed_baseline_vault(self) -> None:
-        """Capture clean baseline pre-images of user files in watch_paths / sandbox_dir."""
+        """Capture clean baseline pre-images of user files (capped at 50% of vault quota)."""
         try:
-            sm = SandboxManager(
-                sandbox_dir=self.sandbox_dir,
-                exclude_dir_names=DEFAULT_EXCLUDED_DIRS,
-                exclude_suffixes=DEFAULT_EXCLUDED_SUFFIXES,
-                max_file_bytes=25 * 1024 * 1024,
-            )
+            seed_dirs: List[Path] = []
+            # When WinFsp is active it already takes live synchronous pre-write
+            # copy-on-open snapshots on Z:\ — skip Z:\ here so the entire 256 MB
+            # startup budget protects ~/Downloads, ~/Documents, and ~/Desktop
+            # for companion ETW coverage outside Z:\.
+            if self.sensor_mode != "winfsp":
+                seed_dirs.append(self.sandbox_dir)
+            for folder in ("Downloads", "Documents", "Desktop"):
+                cand = (Path.home() / folder).resolve()
+                if cand.is_dir() and cand not in seed_dirs:
+                    seed_dirs.append(cand)
+
+            baseline_budget = max(1, self.vault.max_vault_bytes // 2)
             count = 0
-            for target in sm.get_target_files():
-                if self.enforcer.capture_baseline(str(target)) is not None:
-                    count += 1
+            for sdir in seed_dirs:
+                sm = SandboxManager(
+                    sandbox_dir=sdir,
+                    exclude_dir_names=DEFAULT_EXCLUDED_DIRS,
+                    exclude_suffixes=DEFAULT_EXCLUDED_SUFFIXES,
+                    max_file_bytes=25 * 1024 * 1024,
+                )
+                for target in sm.get_target_files():
+                    if self.vault._total_bytes >= baseline_budget:
+                        logger.info(
+                            "[PipelineBridge] Baseline seed reached 50%% budget (%d bytes); reserving remainder for live PIDs.",
+                            self.vault._total_bytes,
+                        )
+                        return
+                    if self.enforcer.capture_baseline(str(target)) is not None:
+                        count += 1
             logger.info("[PipelineBridge] Seeded %d baseline snapshots in %s", count, self._vault_dir)
         except Exception as exc:
             logger.warning("[PipelineBridge] Baseline seed error: %s", exc)
@@ -283,6 +432,12 @@ class PipelineBridge:
             file_path = raw_obj[5:] if raw_obj.startswith("file:") else raw_obj
             dest_path = context.get("dest_path")
             exe_path = context.get("exe_path", "UNKNOWN")
+
+            # Safety-net exemption filter (mirrors C++ etw_sensor.cpp exemptions).
+            # Never skip cross-boundary moves where the destination is a user path.
+            if self.exempt_os_paths and file_path and is_exempt_os_path(file_path, exempt_os_paths=True):
+                if not dest_path or is_exempt_os_path(dest_path, exempt_os_paths=True):
+                    return
 
             # ──── Stage 3: Update DBRG graph ────
             self.dbrg.process_event(ecar_event)
@@ -313,6 +468,12 @@ class PipelineBridge:
 
                 s_entropy = fv.get("S_entropy", 0.0)
                 trust_val = trust_result.get("trust", 100.0)
+                if pid > 0:
+                    with self._lock:
+                        if trust_val < 60.0:
+                            self._high_risk_pids.add(pid)
+                        else:
+                            self._high_risk_pids.discard(pid)
                 ransom_exts = (".locked", ".WNCRY", ".encrypted")
                 ransom_notes = ("Restore-My-Files.txt", "@Please_Read_Me@.txt", "README_RESTORE_FILES.txt")
                 is_ransom_artifact = any(
@@ -320,19 +481,21 @@ class PipelineBridge:
                 ) or os.path.basename(file_path) in ransom_notes
 
                 if pid > 0:
+                    enf_fp = self._canonical_enforcer_path(file_path)
+                    enf_dest = self._canonical_enforcer_path(dest_path) if dest_path else None
                     if (
                         operation in ("FILE_CREATE", "FILE_MODIFY")
                         and trust_val >= 60.0
                         and s_entropy < 0.85
                         and not is_ransom_artifact
                     ):
-                        self.enforcer.capture_baseline(file_path)
+                        self.enforcer.capture_baseline(enf_fp)
                     elif operation in ("FILE_MODIFY", "FILE_MOVE") or is_ransom_artifact:
-                        self.enforcer.bind_baseline(file_path, pid)
-                        if operation == "FILE_MOVE" and dest_path:
-                            self.enforcer.note_rename(pid, file_path, dest_path)
+                        self.enforcer.bind_baseline(enf_fp, pid)
+                        if operation == "FILE_MOVE" and enf_dest:
+                            self.enforcer.note_rename(pid, enf_fp, enf_dest)
                     elif operation == "FILE_CREATE" and (trust_val < 100.0 or is_ransom_artifact or s_entropy >= 0.85):
-                        self.enforcer.note_created(pid, file_path)
+                        self.enforcer.note_created(pid, enf_fp)
 
                 # Update linked UI attack session if this real PID belongs to one
                 attack_id = self._pid_to_attack_id.get(pid)
@@ -341,8 +504,9 @@ class PipelineBridge:
                     session["files_encrypted"] = session.get("files_encrypted", 0) + 1
 
                 exe_lower = exe_path.lower()
+                min_sys_pid = 4 if sys.platform == "win32" else 1
                 is_protected_proc = (
-                    pid <= 1
+                    pid <= min_sys_pid
                     or pid == os.getpid()
                     or pid == os.getppid()
                     or "antigravity" in exe_lower
@@ -353,17 +517,28 @@ class PipelineBridge:
                     and not is_protected_proc
                     and pid not in self._contained_pids
                 ):
-                    if isinstance(self.file_monitor, FanotifyMonitor):
+                    related_descendants = self._collect_descendant_pids(pid)
+                    if hasattr(self.file_monitor, "block_pid"):
                         self.file_monitor.block_pid(pid)
+                        for child_pid in related_descendants:
+                            self.file_monitor.block_pid(child_pid)
                     contain_record = self.containment_engine.contain(
                         pid=pid,
                         dbrg_graph=self.dbrg.get_graph_snapshot(),
                         trust_state=trust_result,
                     )
+                    for child_pid in related_descendants:
+                        try:
+                            self.containment_engine.freezer.freeze(
+                                child_pid, reason=f"MULTI_HOP_CHILD_OF_{pid}"
+                            )
+                        except Exception:
+                            pass
                     enforce_record = self.enforcer.enforce(contain_record)
                     exe_name = os.path.basename(exe_path)
                     info = {
                         "pid": pid,
+                        "related_pids": related_descendants,
                         "attack_id": attack_id,
                         "profile": session.get("profile") if session else "live_os_process",
                         "exe_name": exe_name,
@@ -590,28 +765,49 @@ class PipelineBridge:
             on_event_callback=self._on_ecar_event,
         )
 
+        self._stop_event.clear()
         self.file_monitor.start(self.raw_queue)
+        if self.companion_etw_monitor is not None:
+            try:
+                self.companion_etw_monitor.start(self.raw_queue)
+            except Exception as exc:
+                logger.warning("[PipelineBridge] Companion ETW start failed cleanly (%s); continuing.", exc)
+                self.companion_etw_monitor = None
         self.queue_joiner.start()
 
-        if self.sensor_mode != "fanotify":
+        self._janitor_thread = threading.Thread(
+            target=self._vault_janitor_loop, daemon=True, name="vault-janitor"
+        )
+        self._janitor_thread.start()
+
+        if self.sensor_capabilities.requires_startup_seed or self.companion_etw_monitor is not None:
             threading.Thread(
                 target=self._seed_baseline_vault, daemon=True, name="vault-seed"
             ).start()
 
         logger.info(
-            "[PipelineBridge] Pipeline started (sensor=%s). Watching: %s | Vault: %s",
+            "[PipelineBridge] Pipeline started (sensor=%s, pre_write_gate=%s). Watching: %s | Vault: %s",
             self.sensor_mode,
-            self.fanotify_mount if self.sensor_mode == "fanotify" else self.watch_paths,
+            self.sensor_capabilities.supports_pre_write_gate,
+            self.fanotify_mount if self.sensor_mode in ("fanotify", "winfsp") else self.watch_paths,
             self._vault_dir,
         )
 
     def stop(self):
         """Gracefully stop all pipeline threads and terminate any running attack subprocess."""
         self._running = False
+        self._stop_event.set()
+        if self._janitor_thread is not None and self._janitor_thread.is_alive():
+            self._janitor_thread.join(timeout=2.0)
         try:
             self.file_monitor.stop()
         except Exception:
             pass
+        if self.companion_etw_monitor is not None:
+            try:
+                self.companion_etw_monitor.stop()
+            except Exception:
+                pass
         try:
             self.process_monitor.stop()
         except Exception:
@@ -688,10 +884,24 @@ class PipelineBridge:
         return {
             "stage_1": {
                 "sensor_mode": self.sensor_mode,
-                "fanotify_mount": self.fanotify_mount if self.sensor_mode == "fanotify" else None,
+                "observer_backend": (
+                    f"{self.sensor_capabilities.observer_backend} + Companion ETW"
+                    if self.companion_etw_monitor is not None
+                    else self.sensor_capabilities.observer_backend
+                ),
+                "capabilities": self.sensor_capabilities.to_dict(),
+                "companion_etw_active": self.companion_etw_monitor is not None,
+                "system_wide": self.system_wide,
+                "watch_summary": (
+                    f"System-Wide ({len(self.watch_paths) + len(self.shallow_watch_paths)} roots, OS paths exempt)"
+                    if self.system_wide
+                    else (self.watch_paths[0] if self.watch_paths else "—")
+                ),
+                "fanotify_mount": self.fanotify_mount if self.sensor_mode in ("fanotify", "winfsp") else None,
                 "total_events_processed": self._event_count,
                 "watch_paths": self.watch_paths,
                 "os_platform": platform.system(),
+                "hostname": platform.node(),
                 "vm_hostname": platform.node(),
             },
             "stage_3": {
@@ -862,6 +1072,34 @@ class PipelineBridge:
             "file_verification": file_verification,
         }
 
+    def _collect_descendant_pids(self, pid: int) -> List[int]:
+        """Collect safe-guarded descendant PIDs from live OS tree and DBRG lineage."""
+        min_sys_pid = 4 if sys.platform == "win32" else 1
+        own_pid = os.getpid()
+        parent_pid = os.getppid()
+        found: set = set()
+        try:
+            import psutil
+            if psutil.pid_exists(pid):
+                for child in psutil.Process(pid).children(recursive=True):
+                    if child.pid > min_sys_pid and child.pid not in (pid, own_pid, parent_pid):
+                        found.add(int(child.pid))
+        except Exception:
+            pass
+        try:
+            import networkx as nx
+            g = self.dbrg.get_graph_snapshot()
+            src = f"pid:{pid}"
+            if g.has_node(src):
+                for node in nx.descendants(g, src):
+                    if isinstance(node, str) and node.startswith("pid:") and node[4:].isdigit():
+                        cpid = int(node[4:])
+                        if cpid > min_sys_pid and cpid not in (pid, own_pid, parent_pid):
+                            found.add(cpid)
+        except Exception:
+            pass
+        return sorted(found)
+
     def resolve_threat(self, pid: int, verdict_str: str) -> Dict[str, Any]:
         """
         Resolve a contained threat by PID with a given verdict.
@@ -870,13 +1108,27 @@ class PipelineBridge:
         with self._lock:
             if pid not in self._contained_pids:
                 return {"error": f"PID {pid} is not currently pending containment"}
+            tracked_related = list(self._contained_pids[pid].get("related_pids") or [])
 
         try:
             verdict = Verdict(verdict_str.upper())
         except ValueError:
             return {"error": f"Invalid verdict: {verdict_str}. Use MALICIOUS or FALSE_POSITIVE"}
 
-        resolution = self.enforcer.resolve(pid, verdict)
+        # Sync dynamically attached watch roots (e.g., newly created root folders) before rollback
+        if self.system_wide and isinstance(self.file_monitor, FileMonitor):
+            roots = list(self.enforcer.allowed_roots or [])
+            for rp in self.file_monitor._watched_recursive:
+                if rp not in roots:
+                    roots.append(rp)
+            self.enforcer.allowed_roots = roots
+
+        related_pids = (
+            sorted(set(tracked_related) | set(self._collect_descendant_pids(pid)))
+            if verdict == Verdict.MALICIOUS
+            else []
+        )
+        resolution = self.enforcer.resolve(pid, verdict, related_pids=related_pids)
         if not resolution.success and resolution.error:
             return {"error": resolution.error}
 
@@ -886,6 +1138,13 @@ class PipelineBridge:
         if verdict == Verdict.MALICIOUS:
             self._resolved_malicious_pids.add(pid)
             self.process_monitor.forget_pid(pid)
+            for rpid in related_pids:
+                self._resolved_malicious_pids.add(rpid)
+                self.process_monitor.forget_pid(rpid)
+                try:
+                    self.vault.purge(rpid)
+                except Exception:
+                    pass
             if session and session.get("proc") is not None:
                 try:
                     session["proc"].wait(timeout=2.0)
@@ -920,7 +1179,7 @@ class PipelineBridge:
             }
 
         if verdict == Verdict.FALSE_POSITIVE:
-            if isinstance(self.file_monitor, FanotifyMonitor):
+            if hasattr(self.file_monitor, "unblock_pid"):
                 self.file_monitor.unblock_pid(pid)
             self.fusion.sigmoid.reset_pid(pid)
             result["acl_restored"] = resolution.acl_restored
@@ -930,6 +1189,7 @@ class PipelineBridge:
         with self._lock:
             self._contained_pids.pop(pid, None)
             self._pending_resolutions.pop(pid, None)
+            self._high_risk_pids.discard(pid)
             self._resolution_history.insert(0, result)
             self._resolution_history = self._resolution_history[:20]
 
@@ -974,12 +1234,12 @@ class PipelineBridge:
 
     def simulate_benign(self, num_files: int = 5) -> Dict[str, Any]:
         """
-        Create and update benign low-entropy workspace files in WATCH_DIR
+        Create and update benign low-entropy workspace files in sandbox_dir
         via an isolated child process so Stage 1 FileMonitor + QueueJoiner
         captures a real external PID flowing cleanly through Stages 1-7
         as BENIGN / SAFE.
         """
-        watch_dir = Path(self.watch_paths[0])
+        watch_dir = self.sandbox_dir
         watch_dir.mkdir(parents=True, exist_ok=True)
         benign_dir = watch_dir / "benign_activity"
         benign_dir.mkdir(parents=True, exist_ok=True)
@@ -1169,7 +1429,12 @@ class PipelineBridge:
         def _watch_subprocess():
             try:
                 rc = proc.wait()
-                if rc not in (0, -9, -15) and proc.stderr is not None:
+                # POSIX SIGKILL returns -9; Windows TerminateProcess returns 1
+                expected_kill = (
+                    rc in (0, -9, -15)
+                    or (sys.platform == "win32" and attack_pid in self._resolved_malicious_pids)
+                )
+                if not expected_kill and proc.stderr is not None:
                     err_txt = proc.stderr.read().decode("utf-8", errors="replace").strip()
                     if err_txt:
                         logger.warning("[PipelineBridge] Attack worker (PID=%d) exited rc=%d: %s", attack_pid, rc, err_txt)

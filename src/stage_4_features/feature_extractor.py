@@ -35,8 +35,7 @@ from typing import Any, Dict, Optional
 
 from src.stage_4_features.entropy_calculator import (
     read_file_head,
-    shannon_entropy,
-    byte_histogram_stats,
+    entropy_and_histogram_stats,
     normalize_entropy,
     BUFFER_SIZE,
 )
@@ -133,8 +132,7 @@ class FeatureExtractor:
                 data = read_file_head(file_path, BUFFER_SIZE)
 
             if data is not None:
-                entropy_raw = shannon_entropy(data)
-                hist_variance, hist_kurtosis = byte_histogram_stats(data)
+                entropy_raw, hist_variance, hist_kurtosis = entropy_and_histogram_stats(data)
                 self.total_files_sampled += 1
             else:
                 # File not readable (offline dataset replay, deleted, permission, etc.)

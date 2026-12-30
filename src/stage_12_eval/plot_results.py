@@ -208,6 +208,89 @@ def render_latency_vs_f1_svg(
     return out_path
 
 
+def render_baseline_comparison_svg(
+    baseline_rows: List[Dict[str, Any]], out_path: Path
+) -> Path:
+    """Render F1 vs FPR comparison across detector baselines and full BIRF."""
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    width, height = 760, 400
+    margin_l, margin_r, margin_t, margin_b = 75, 40, 70, 75
+    plot_w = width - margin_l - margin_r
+    plot_h = height - margin_t - margin_b
+
+    lines = [_svg_header(width, height, "Detector Baseline Comparison: F1 Score vs False Positive Rate")]
+    lines.append(
+        '<rect x="520" y="44" width="14" height="14" fill="#10b981" rx="2"/>'
+        '<text x="540" y="56" fill="#cbd5e1" font-size="12">F1 Score</text>'
+        '<rect x="620" y="44" width="14" height="14" fill="#f43f5e" rx="2"/>'
+        '<text x="640" y="56" fill="#cbd5e1" font-size="12">False Positive Rate</text>'
+    )
+    for pct in (0, 25, 50, 75, 100):
+        y = margin_t + plot_h - (pct / 100.0) * plot_h
+        lines.append(
+            f'<line x1="{margin_l}" y1="{y:.1f}" x2="{width - margin_r}" y2="{y:.1f}" '
+            f'stroke="#1e293b" stroke-width="1"/>'
+            f'<text x="{margin_l - 10}" y="{y + 4:.1f}" text-anchor="end" fill="#94a3b8" font-size="11">{pct}%</text>'
+        )
+
+    n = max(1, len(baseline_rows))
+    group_w = plot_w / n
+    bar_w = min(48.0, group_w * 0.28)
+    for idx, row in enumerate(baseline_rows):
+        cx = margin_l + (idx + 0.5) * group_w
+        f1 = float(row.get("f1", 0.0)) * 100.0
+        fpr = float(row.get("fpr", 0.0)) * 100.0
+        for offset, val, color in ((-bar_w - 4, f1, "#10b981"), (4, fpr, "#f43f5e")):
+            bh = max(2.0, (val / 100.0) * plot_h)
+            bx = cx + offset
+            by = margin_t + plot_h - bh
+            lines.append(
+                f'<rect x="{bx:.1f}" y="{by:.1f}" width="{bar_w:.1f}" height="{bh:.1f}" fill="{color}" rx="4"/>'
+                f'<text x="{bx + bar_w / 2:.1f}" y="{by - 6:.1f}" text-anchor="middle" fill="#e2e8f0" font-size="11">{val:.1f}%</text>'
+            )
+        lines.append(
+            f'<text x="{cx:.1f}" y="{height - 40}" text-anchor="middle" fill="#f1f5f9" font-size="12" font-weight="600">'
+            f'{escape(str(row.get("detector", "")))}</text>'
+        )
+    lines.append("</svg>\n")
+    out_path.write_text("\n".join(lines), encoding="utf-8")
+    return out_path
+
+
+def render_overhead_comparison_svg(
+    overhead_rows: List[Dict[str, Any]], out_path: Path
+) -> Path:
+    """Render measured system overhead (Throughput MB/s & RSS MB)."""
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    width, height = 760, 380
+    margin_l, margin_r, margin_t, margin_b = 75, 40, 65, 75
+    plot_w = width - margin_l - margin_r
+    plot_h = height - margin_t - margin_b
+    max_mbps = max([float(r.get("throughput_mb_s", 1.0)) for r in overhead_rows] + [1.0]) * 1.15
+
+    lines = [_svg_header(width, height, "Measured Runtime Cost: Sustained I/O Throughput (MB/s)")]
+    n = max(1, len(overhead_rows))
+    group_w = plot_w / n
+    bar_w = min(68.0, group_w * 0.45)
+    for idx, row in enumerate(overhead_rows):
+        cx = margin_l + (idx + 0.5) * group_w
+        mbps = float(row.get("throughput_mb_s", 0.0))
+        rss = float(row.get("rss_mb", 0.0))
+        bh = max(2.0, (mbps / max_mbps) * plot_h)
+        bx = cx - bar_w / 2
+        by = margin_t + plot_h - bh
+        lines.append(
+            f'<rect x="{bx:.1f}" y="{by:.1f}" width="{bar_w:.1f}" height="{bh:.1f}" fill="#38bdf8" rx="4"/>'
+            f'<text x="{cx:.1f}" y="{by - 6:.1f}" text-anchor="middle" fill="#e2e8f0" font-size="11">'
+            f'{mbps:.1f} MB/s ({rss:.1f} MB)</text>'
+            f'<text x="{cx:.1f}" y="{height - 38}" text-anchor="middle" fill="#f1f5f9" font-size="12" font-weight="600">'
+            f'{escape(str(row.get("profile", "")))}</text>'
+        )
+    lines.append("</svg>\n")
+    out_path.write_text("\n".join(lines), encoding="utf-8")
+    return out_path
+
+
 def generate_stage12_charts(summary: Dict[str, Any], output_dir: Path) -> List[Path]:
     """Generate all Stage 12 SVG charts from the ablation summary dictionary."""
     fig_dir = Path(output_dir) / "figures"
@@ -228,6 +311,18 @@ def generate_stage12_charts(summary: Dict[str, Any], output_dir: Path) -> List[P
         generated.append(
             render_latency_vs_f1_svg(
                 summary["param_sweep"], fig_dir / "latency_vs_f1.svg"
+            )
+        )
+    if summary.get("baseline_comparison"):
+        generated.append(
+            render_baseline_comparison_svg(
+                summary["baseline_comparison"], fig_dir / "baseline_comparison.svg"
+            )
+        )
+    if summary.get("system_overhead"):
+        generated.append(
+            render_overhead_comparison_svg(
+                summary["system_overhead"], fig_dir / "system_overhead.svg"
             )
         )
     return generated

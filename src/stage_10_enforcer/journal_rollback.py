@@ -34,7 +34,7 @@ import tempfile
 import threading
 import time
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 logger = logging.getLogger(__name__)
 
@@ -64,9 +64,10 @@ class JournalEntry:
     ts: float
     renamed_to: List[str] = field(default_factory=list)
     created_paths: List[str] = field(default_factory=list)
+    shared_from_pid: Optional[int] = None
 
     def to_dict(self) -> dict:
-        return {
+        d = {
             "pid": self.pid,
             "original_path": self.original_path,
             "blob_name": self.blob_name,
@@ -78,6 +79,9 @@ class JournalEntry:
             "renamed_to": list(self.renamed_to),
             "created_paths": list(self.created_paths),
         }
+        if self.shared_from_pid is not None:
+            d["shared_from_pid"] = self.shared_from_pid
+        return d
 
     @classmethod
     def from_dict(cls, d: dict) -> "JournalEntry":
@@ -92,6 +96,7 @@ class JournalEntry:
             ts=d["ts"],
             renamed_to=list(d.get("renamed_to", [])),
             created_paths=list(d.get("created_paths", [])),
+            shared_from_pid=d.get("shared_from_pid"),
         )
 
 
@@ -111,10 +116,13 @@ class JournalVault:
     block_size : int
         Copy chunk size for mmap reads (default 64 KB).
     max_vault_bytes : int
-        Total vault size cap (default 512 MB). New snapshots are
-        refused (never evicted) if this would be exceeded.
+        Total vault size cap (default 512 MB). When ``evict_under_pressure``
+        is False (default), new snapshots exceeding this cap are refused.
     max_file_bytes : int
         Per-file size cap (default 256 MB).
+    evict_under_pressure : bool
+        If True, evicts oldest unprotected benign PID snapshots (LRU) to
+        make room when approaching ``max_vault_bytes``.
     """
 
     def __init__(
@@ -123,6 +131,7 @@ class JournalVault:
         block_size: int = 65536,
         max_vault_bytes: int = 512 * 1024 * 1024,
         max_file_bytes: int = 256 * 1024 * 1024,
+        evict_under_pressure: bool = False,
     ) -> None:
         if vault_dir is None:
             vault_dir = os.path.join(tempfile.gettempdir(), ".journal_vault")
@@ -130,6 +139,7 @@ class JournalVault:
         self.block_size = block_size
         self.max_vault_bytes = max_vault_bytes
         self.max_file_bytes = max_file_bytes
+        self.evict_under_pressure = evict_under_pressure
 
         self._lock = threading.Lock()
         # pid -> {realpath_key -> JournalEntry}
@@ -137,6 +147,9 @@ class JournalVault:
         self._total_bytes: int = 0
         self.skipped_over_cap: int = 0
         self.total_snapshots: int = 0
+        self.evicted_bytes: int = 0
+        self.evicted_pids: int = 0
+        self.zero_copy_links: int = 0
 
         self._init_vault_dir()
         self._load_all_manifests()
@@ -207,6 +220,7 @@ class JournalVault:
         """Reload entries from persisted manifests on construction."""
         if not os.path.isdir(self.vault_dir):
             return
+        seen_inodes: Set[Tuple[int, int]] = set()
         for name in os.listdir(self.vault_dir):
             pid_dir = os.path.join(self.vault_dir, name)
             if not os.path.isdir(pid_dir):
@@ -228,7 +242,12 @@ class JournalVault:
                     entries[key] = entry
                     blob_path = os.path.join(pid_dir, entry.blob_name)
                     if os.path.isfile(blob_path):
-                        self._total_bytes += os.path.getsize(blob_path)
+                        st = os.lstat(blob_path)
+                        ino_key = (st.st_dev, st.st_ino)
+                        if st.st_ino == 0 or ino_key not in seen_inodes:
+                            if st.st_ino != 0:
+                                seen_inodes.add(ino_key)
+                            self._total_bytes += st.st_size
                     self.total_snapshots += 1
                 self._entries[pid] = entries
             except Exception as exc:
@@ -243,11 +262,91 @@ class JournalVault:
         """Deterministic key from a realpath (SHA-1 hex)."""
         return hashlib.sha1(path.encode("utf-8", errors="surrogateescape")).hexdigest()
 
+    def _reuse_baseline_locked(self, key: str, pid: int, baseline: JournalEntry) -> Optional[JournalEntry]:
+        """
+        Zero-copy bind *baseline* (PID 0) to *pid* under lock. Uses OS hardlink
+        when permitted, or shared reference (``shared_from_pid=0``) when OS
+        hardlinks are restricted — allocating 0 extra physical disk bytes.
+        """
+        src_blob = os.path.join(self.vault_dir, "0", baseline.blob_name)
+        if not os.path.isfile(src_blob):
+            return None
+
+        pid_dir = os.path.join(self.vault_dir, str(pid))
+        os.makedirs(pid_dir, exist_ok=True)
+        dst_blob = os.path.join(pid_dir, baseline.blob_name)
+
+        shared_pid: Optional[int] = None
+        try:
+            if os.path.exists(dst_blob):
+                os.unlink(dst_blob)
+            os.link(src_blob, dst_blob)
+        except OSError:
+            shared_pid = 0
+
+        self.zero_copy_links += 1
+        entry = JournalEntry(
+            pid=pid,
+            original_path=baseline.original_path,
+            blob_name=baseline.blob_name,
+            sha256=baseline.sha256,
+            size=baseline.size,
+            mode=baseline.mode,
+            mtime_ns=baseline.mtime_ns,
+            ts=time.time(),
+            shared_from_pid=shared_pid,
+        )
+        self._entries.setdefault(pid, {})[key] = entry
+        self.total_snapshots += 1
+        return entry
+
+    def _evict_for_space_locked(
+        self,
+        needed_bytes: int,
+        protected_pids: Optional[Sequence[int]] = None,
+        exclude_pid: Optional[int] = None,
+    ) -> int:
+        """
+        Evict oldest unprotected PIDs (pid > 0) under lock until
+        ``_total_bytes + needed_bytes <= max_vault_bytes``.
+        Returns bytes freed.
+        """
+        if not self.evict_under_pressure or needed_bytes > self.max_vault_bytes:
+            return 0
+        protected = set(protected_pids or ())
+        protected.add(0)
+        if exclude_pid is not None:
+            protected.add(exclude_pid)
+
+        # Sort candidate PIDs by oldest activity timestamp (LRU)
+        candidates: List[Tuple[float, int]] = []
+        for p, p_entries in self._entries.items():
+            if p <= 0 or p in protected:
+                continue
+            latest_ts = max((e.ts for e in p_entries.values()), default=0.0)
+            candidates.append((latest_ts, p))
+        candidates.sort()
+
+        freed_total = 0
+        for _, victim_pid in candidates:
+            if self._total_bytes + needed_bytes <= self.max_vault_bytes:
+                break
+            freed = self._purge_locked(victim_pid)
+            self.evicted_pids += 1
+            self.evicted_bytes += freed
+            freed_total += freed
+        return freed_total
+
     # ------------------------------------------------------------------
     #   snapshot
     # ------------------------------------------------------------------
 
-    def snapshot(self, path: str, pid: int) -> Optional[JournalEntry]:
+    def snapshot(
+        self,
+        path: str,
+        pid: int,
+        protected_pids: Optional[Sequence[int]] = None,
+    ) -> Optional[JournalEntry]:
         """
         Capture a pre-write snapshot of *path* for *pid*.
 
@@ -258,12 +357,17 @@ class JournalVault:
         Never raises into the caller.
         """
         try:
-            return self._snapshot_inner(path, pid)
+            return self._snapshot_inner(path, pid, protected_pids=protected_pids)
         except Exception as exc:
             logger.warning("[Vault] snapshot failed for %s (pid=%d): %s", path, pid, exc)
             return None
 
-    def _snapshot_inner(self, path: str, pid: int) -> Optional[JournalEntry]:
+    def _snapshot_inner(
+        self,
+        path: str,
+        pid: int,
+        protected_pids: Optional[Sequence[int]] = None,
+    ) -> Optional[JournalEntry]:
         rp = os.path.realpath(path)
         key = self._path_key(rp)
 
@@ -290,6 +394,21 @@ class JournalVault:
 
         file_size = st.st_size
 
+        # Zero-copy fast path: reuse unmodified PID 0 baseline blob
+        if pid > 0:
+            entry = None
+            with self._lock:
+                baseline = self._entries.get(0, {}).get(key)
+                if (
+                    baseline is not None
+                    and baseline.size == file_size
+                    and baseline.mtime_ns == st.st_mtime_ns
+                ):
+                    entry = self._reuse_baseline_locked(key, pid, baseline)
+            if entry is not None:
+                self._save_manifest(pid)
+                return entry
+
         # Size caps
         if file_size > self.max_file_bytes:
             logger.warning(
@@ -300,6 +419,10 @@ class JournalVault:
             return None
 
         with self._lock:
+            if self._total_bytes + file_size > self.max_vault_bytes:
+                self._evict_for_space_locked(
+                    file_size, protected_pids=protected_pids, exclude_pid=pid
+                )
             if self._total_bytes + file_size > self.max_vault_bytes:
                 logger.warning(
                     "[Vault] Vault capacity exceeded (%d + %d > %d), skipping %s",
@@ -425,13 +548,28 @@ class JournalVault:
                 ):
                     return existing
                 if existing is not None:
-                    # Remove stale baseline entry so updated SAFE content is saved
-                    self._entries[0].pop(key, None)
+                    # Preserve baseline bytes for any active PID sharing PID 0's blob before refresh
                     old_blob = os.path.join(self.vault_dir, "0", existing.blob_name)
                     if os.path.isfile(old_blob):
-                        self._total_bytes = max(0, self._total_bytes - os.path.getsize(old_blob))
+                        for other_pid, other_entries in self._entries.items():
+                            if other_pid <= 0:
+                                continue
+                            ref = other_entries.get(key)
+                            if ref is not None and ref.shared_from_pid == 0:
+                                dst_dir = os.path.join(self.vault_dir, str(other_pid))
+                                os.makedirs(dst_dir, exist_ok=True)
+                                dst_blob = os.path.join(dst_dir, ref.blob_name)
+                                shutil.copy2(old_blob, dst_blob)
+                                ref.shared_from_pid = None
+                                self._total_bytes += ref.size
+                    self._entries[0].pop(key, None)
+                    if os.path.isfile(old_blob):
                         try:
+                            old_st = os.lstat(old_blob)
+                            is_last = old_st.st_nlink <= 1
                             os.unlink(old_blob)
+                            if is_last:
+                                self._total_bytes = max(0, self._total_bytes - old_st.st_size)
                         except OSError:
                             pass
 
@@ -440,11 +578,15 @@ class JournalVault:
             logger.debug("[Vault] snapshot_baseline failed for %s: %s", path, exc)
             return None
 
-    def bind_baseline(self, path: str, pid: int) -> Optional[JournalEntry]:
+    def bind_baseline(
+        self,
+        path: str,
+        pid: int,
+        protected_pids: Optional[Sequence[int]] = None,
+    ) -> Optional[JournalEntry]:
         """
         Bind an existing clean baseline snapshot (PID 0) to *pid* using
-        first-copy-wins semantics so *pid*'s rollback can restore clean pre-attack
-        bytes even when detection occurred post-write.
+        first-copy-wins semantics and zero-copy reuse.
         """
         if pid <= 0:
             return None
@@ -463,35 +605,12 @@ class JournalVault:
             if baseline is None:
                 return None
 
-            src_blob = os.path.join(self.vault_dir, "0", baseline.blob_name)
-            if not os.path.isfile(src_blob):
+            entry = self._reuse_baseline_locked(key, pid, baseline)
+            if entry is None:
                 return None
-
-            if self._total_bytes + baseline.size > self.max_vault_bytes:
-                self.skipped_over_cap += 1
-                return None
-
-            pid_dir = os.path.join(self.vault_dir, str(pid))
-            os.makedirs(pid_dir, exist_ok=True)
-            dst_blob = os.path.join(pid_dir, baseline.blob_name)
-            shutil.copy2(src_blob, dst_blob)
-
-            entry = JournalEntry(
-                pid=pid,
-                original_path=baseline.original_path,
-                blob_name=baseline.blob_name,
-                sha256=baseline.sha256,
-                size=baseline.size,
-                mode=baseline.mode,
-                mtime_ns=baseline.mtime_ns,
-                ts=time.time(),
-            )
-            self._entries.setdefault(pid, {})[key] = entry
-            self._total_bytes += baseline.size
-            self.total_snapshots += 1
 
         self._save_manifest(pid)
-        logger.info("[Vault] Bound clean baseline for %s -> PID=%d", rp, pid)
+        logger.info("[Vault] Bound clean baseline for %s -> PID=%d (zero-copy)", rp, pid)
         return entry
 
     # ------------------------------------------------------------------
@@ -560,34 +679,48 @@ class JournalVault:
                 result.extend(pid_entries.values())
             return result
 
+    def blob_path(self, entry: JournalEntry) -> str:
+        """Return the filesystem path of the stored blob for *entry*."""
+        owner_pid = entry.shared_from_pid if entry.shared_from_pid is not None else entry.pid
+        return os.path.join(self.vault_dir, str(owner_pid), entry.blob_name)
+
     def read_blob(self, entry: JournalEntry) -> bytes:
         """Read and return the stored blob bytes for an entry."""
-        blob_path = os.path.join(self.vault_dir, str(entry.pid), entry.blob_name)
-        with open(blob_path, "rb") as f:
+        with open(self.blob_path(entry), "rb") as f:
             return f.read()
 
+    def verify_blob_sha256(self, entry: JournalEntry) -> bool:
+        """Stream-verify *entry*'s blob SHA-256 in constant ``block_size`` RAM."""
+        hasher = hashlib.sha256()
+        with open(self.blob_path(entry), "rb") as f:
+            for chunk in iter(lambda: f.read(self.block_size), b""):
+                hasher.update(chunk)
+        return hasher.hexdigest() == entry.sha256
+
     # ------------------------------------------------------------------
-    #   purge
+    #   purge & TTL / LRU eviction
     # ------------------------------------------------------------------
 
-    def purge(self, pid: int) -> int:
-        """Delete all blobs and manifests for *pid*. Returns bytes freed."""
+    def _purge_locked(self, pid: int) -> int:
+        """Internal purge assuming ``self._lock`` is held. Returns physical bytes freed."""
         freed = 0
         pid_dir = os.path.join(self.vault_dir, str(pid))
+        pid_entries = self._entries.pop(pid, {})
+        for entry in pid_entries.values():
+            if entry.shared_from_pid is not None:
+                continue
+            bpath = os.path.join(pid_dir, entry.blob_name)
+            if os.path.isfile(bpath):
+                try:
+                    st = os.lstat(bpath)
+                    is_last_link = st.st_nlink <= 1
+                    os.unlink(bpath)
+                    if is_last_link:
+                        freed += st.st_size
+                except OSError:
+                    pass
+        self._total_bytes = max(0, self._total_bytes - freed)
 
-        with self._lock:
-            pid_entries = self._entries.pop(pid, {})
-            for entry in pid_entries.values():
-                blob_path = os.path.join(pid_dir, entry.blob_name)
-                if os.path.isfile(blob_path):
-                    freed += os.path.getsize(blob_path)
-                    try:
-                        os.unlink(blob_path)
-                    except OSError:
-                        pass
-            self._total_bytes = max(0, self._total_bytes - freed)
-
-        # Remove manifest and directory
         manifest = self._manifest_path(pid)
         if os.path.isfile(manifest):
             try:
@@ -598,9 +731,62 @@ class JournalVault:
             os.rmdir(pid_dir)
         except OSError:
             pass
+        return freed
 
+    def purge(self, pid: int) -> int:
+        """Delete all blobs and manifests for *pid*. Returns physical bytes freed."""
+        with self._lock:
+            freed = self._purge_locked(pid)
         logger.info("[Vault] Purged pid=%d, freed %d bytes", pid, freed)
         return freed
+
+    def evict_stale(
+        self,
+        max_age_sec: float = 60.0,
+        protected_pids: Optional[Sequence[int]] = None,
+        is_pid_alive: Optional[Callable[[int], bool]] = None,
+        exited_grace_sec: float = 10.0,
+    ) -> int:
+        """
+        Reclaim vault disk space from expired or exited benign PIDs without
+        touching ``PID 0`` baselines or any PID in *protected_pids*.
+        Returns total physical bytes freed.
+        """
+        now = time.time()
+        protected = set(protected_pids or ())
+        protected.add(0)
+        to_evict: List[int] = []
+
+        with self._lock:
+            for p, p_entries in self._entries.items():
+                if p <= 0 or p in protected:
+                    continue
+                latest_ts = max((e.ts for e in p_entries.values()), default=0.0)
+                age = now - latest_ts
+                if age >= max_age_sec:
+                    to_evict.append(p)
+                elif is_pid_alive is not None and age >= exited_grace_sec:
+                    try:
+                        if not is_pid_alive(p):
+                            to_evict.append(p)
+                    except Exception:
+                        pass
+
+        freed_total = 0
+        for p in to_evict:
+            freed = self.purge(p)
+            with self._lock:
+                self.evicted_pids += 1
+                self.evicted_bytes += freed
+            freed_total += freed
+
+        if to_evict:
+            logger.info(
+                "[Vault] Evicted %d stale/benign PID(s), freed %d bytes",
+                len(to_evict),
+                freed_total,
+            )
+        return freed_total
 
     # ------------------------------------------------------------------
     #   stats
@@ -618,6 +804,9 @@ class JournalVault:
             "max_vault_bytes": self.max_vault_bytes,
             "max_file_bytes": self.max_file_bytes,
             "skipped_over_cap": self.skipped_over_cap,
+            "evicted_bytes": self.evicted_bytes,
+            "evicted_pids": self.evicted_pids,
+            "zero_copy_links": self.zero_copy_links,
             "vault_dir": self.vault_dir,
         }
 
@@ -705,10 +894,17 @@ class RollbackEngine:
         if self.allowed_roots is None:
             return True
         rp = os.path.realpath(path)
-        return any(
-            rp.startswith(root + os.sep) or rp == root
-            for root in self.allowed_roots
-        )
+        for root in self.allowed_roots:
+            if rp == root:
+                return True
+            if root == os.sep:
+                if rp.startswith(os.sep):
+                    return True
+            else:
+                prefix = root.rstrip("\\/") + os.sep
+                if rp.startswith(prefix):
+                    return True
+        return False
 
     def rollback(self, pid: int) -> RollbackReport:
         """
@@ -756,9 +952,21 @@ class RollbackEngine:
 
         return report
 
+    @staticmethod
+    def _stream_sha256(file_path: str, chunk_size: int = 65536) -> Tuple[str, int]:
+        """Compute SHA-256 hex digest and byte count in constant chunk_size RAM."""
+        hasher = hashlib.sha256()
+        total = 0
+        with open(file_path, "rb") as f:
+            for chunk in iter(lambda: f.read(chunk_size), b""):
+                hasher.update(chunk)
+                total += len(chunk)
+        return hasher.hexdigest(), total
+
     def _restore_one(self, entry: JournalEntry) -> FileRestoreResult:
-        """Restore a single file from its journal entry."""
+        """Restore a single file from its journal entry using constant chunk RAM."""
         path = entry.original_path
+        chunk_size = self.vault.block_size
 
         # 1. Allowed roots check
         if not self._is_allowed(path):
@@ -775,16 +983,16 @@ class RollbackEngine:
                     reason="outside_allowed_roots",
                 )
 
-        # 2. Read and verify blob
+        # 2. Stream-verify blob SHA-256 without loading entire file into RAM
+        blob_path = self.vault.blob_path(entry)
         try:
-            blob_data = self.vault.read_blob(entry)
+            blob_sha, blob_bytes = self._stream_sha256(blob_path, chunk_size=chunk_size)
         except Exception as exc:
             return FileRestoreResult(
                 original_path=path, success=False,
                 reason=f"blob_read_error: {exc}",
             )
 
-        blob_sha = hashlib.sha256(blob_data).hexdigest()
         if blob_sha != entry.sha256:
             return FileRestoreResult(
                 original_path=path, success=False,
@@ -796,23 +1004,22 @@ class RollbackEngine:
             return FileRestoreResult(
                 original_path=path, success=True,
                 reason="dry_run",
-                bytes_restored=len(blob_data),
+                bytes_restored=blob_bytes,
                 sha256_ok=True,
             )
 
-        # 3 + 4. Atomic restore
+        # 3 + 4. Atomic streaming restore
         try:
-            removed = self._do_restore(entry, blob_data)
+            removed = self._do_restore(entry, blob_path, chunk_size=chunk_size)
         except Exception as exc:
             return FileRestoreResult(
                 original_path=path, success=False,
                 reason=f"restore_error: {exc}",
             )
 
-        # Verify restored file hash
+        # Verify restored file hash in constant chunk RAM
         try:
-            with open(path, "rb") as f:
-                restored_sha = hashlib.sha256(f.read()).hexdigest()
+            restored_sha, _ = self._stream_sha256(path, chunk_size=chunk_size)
             sha256_ok = (restored_sha == entry.sha256)
         except OSError:
             sha256_ok = False
@@ -821,15 +1028,15 @@ class RollbackEngine:
             original_path=path,
             success=True,
             reason="restored",
-            bytes_restored=len(blob_data),
+            bytes_restored=blob_bytes,
             sha256_ok=sha256_ok,
             removed_artifacts=removed,
         )
 
     def _do_restore(
-        self, entry: JournalEntry, blob_data: bytes,
+        self, entry: JournalEntry, blob_path: str, chunk_size: int = 65536,
     ) -> List[str]:
-        """Write bytes and clean up artifacts. Returns list of removed paths."""
+        """Stream bytes from *blob_path* and clean up artifacts. Returns removed paths."""
         path = entry.original_path
         removed: List[str] = []
 
@@ -839,14 +1046,26 @@ class RollbackEngine:
             os.makedirs(parent, exist_ok=True)
 
         # Write via ACL temporarily_writable if available
+        def _win_retry(fn: Callable[[], None]) -> None:
+            attempts = 5 if sys.platform == "win32" else 1
+            for i in range(attempts):
+                try:
+                    fn()
+                    return
+                except PermissionError:
+                    if i >= attempts - 1:
+                        raise
+                    time.sleep(0.02 * (i + 1))
+
         def _write():
             tmp_fd, tmp_path = tempfile.mkstemp(dir=parent, prefix=".restore_")
             try:
-                with os.fdopen(tmp_fd, "wb") as f:
-                    f.write(blob_data)
-                    f.flush()
-                    os.fsync(f.fileno())
-                os.replace(tmp_path, path)
+                with open(blob_path, "rb") as src_f, os.fdopen(tmp_fd, "wb") as dst_f:
+                    for chunk in iter(lambda: src_f.read(chunk_size), b""):
+                        dst_f.write(chunk)
+                    dst_f.flush()
+                    os.fsync(dst_f.fileno())
+                _win_retry(lambda: os.replace(tmp_path, path))
             except Exception:
                 try:
                     os.unlink(tmp_path)
@@ -877,9 +1096,9 @@ class RollbackEngine:
                 try:
                     if self.acl is not None:
                         with self.acl.temporarily_writable(rp):
-                            os.unlink(rp)
+                            _win_retry(lambda target=rp: os.unlink(target))
                     else:
-                        os.unlink(rp)
+                        _win_retry(lambda target=rp: os.unlink(target))
                     removed.append(rp)
                 except OSError as exc:
                     logger.warning("[Rollback] Failed to remove artifact %s: %s", rp, exc)
@@ -891,9 +1110,9 @@ class RollbackEngine:
                 try:
                     if self.acl is not None:
                         with self.acl.temporarily_writable(cp):
-                            os.unlink(cp)
+                            _win_retry(lambda target=cp: os.unlink(target))
                     else:
-                        os.unlink(cp)
+                        _win_retry(lambda target=cp: os.unlink(target))
                     removed.append(cp)
                 except OSError as exc:
                     logger.warning("[Rollback] Failed to remove artifact %s: %s", cp, exc)

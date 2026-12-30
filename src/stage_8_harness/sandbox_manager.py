@@ -29,11 +29,12 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
 DEFAULT_SANDBOX_DIR = PROJECT_ROOT / "sandbox_env"
 
 # ── Known ransomware extensions (for dirty-sandbox filtering) ────────
-_RANSOMWARE_EXTENSIONS: Set[str] = {".locked", ".WNCRY", ".encrypted"}
+_RANSOMWARE_EXTENSIONS: Set[str] = {".locked", ".WNCRY", ".encrypted", ".pcr", ".mhop"}
 _RANSOM_NOTE_NAMES: Set[str] = {
     "Restore-My-Files.txt",
     "@Please_Read_Me@.txt",
     "README_RESTORE_FILES.txt",
+    "RESTORE_TREE.txt",
 }
 
 

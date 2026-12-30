@@ -14,7 +14,9 @@ import json
 import logging
 import os
 import queue
+import shutil
 import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
@@ -24,6 +26,83 @@ logger = logging.getLogger(__name__)
 
 _PROJECT_ROOT = Path(__file__).resolve().parent.parent
 _DEFAULT_SENSOR_BIN = Path(__file__).resolve().parent / "fanotify_sensor"
+
+
+def is_fanotify_available(mount_path: str = "/mnt/user_home") -> tuple[bool, str]:
+    """
+    Check whether kernel ``fanotify`` monitoring can run in the current host environment.
+
+    Returns ``(available, reason)``. Fails safely on Windows, uncompiled Linux
+    hosts, non-existent mount points, or unprivileged shells without ``CAP_SYS_ADMIN``.
+    """
+    if sys.platform != "linux":
+        return False, f"fanotify is Linux-only (current platform: {sys.platform})"
+    if not _DEFAULT_SENSOR_BIN.is_file():
+        return False, f"fanotify_sensor binary not built ({_DEFAULT_SENSOR_BIN})"
+    mount = Path(mount_path).expanduser()
+    if not mount.is_dir():
+        return False, f"fanotify mount directory does not exist ({mount})"
+    if not os.path.ismount(str(mount)):
+        return False, f"fanotify path is not a mounted filesystem ({mount})"
+    if hasattr(os, "geteuid") and os.geteuid() == 0:
+        return True, "running as root"
+    getcap_bin = shutil.which("getcap") or "/usr/sbin/getcap"
+    if Path(getcap_bin).exists():
+        try:
+            res = subprocess.run(
+                [getcap_bin, str(_DEFAULT_SENSOR_BIN)],
+                capture_output=True,
+                text=True,
+                timeout=3,
+            )
+            if "cap_sys_admin" in (res.stdout or "").lower():
+                return True, "CAP_SYS_ADMIN capability present"
+        except Exception:
+            pass
+    return False, "requires root or CAP_SYS_ADMIN on collector/fanotify_sensor"
+
+
+def resolve_sensor_mode(
+    requested: str = "auto",
+    mount_path: str = "/mnt/user_home",
+    allow_fallback: bool = True,
+    winfsp_mount: Optional[str] = None,
+    winfsp_backing_dir: Optional[str] = None,
+    minifilter_port: Optional[str] = None,
+) -> str:
+    """
+    Dynamically resolve the Stage 1 filesystem sensor for Windows or Linux.
+
+    Delegates to ``collector.sensor_resolver.resolve_active_sensor()`` across
+    native capabilities:
+      - Linux   : ``fanotify`` -> ``inotify``
+      - Windows : ``minifilter`` -> ``winfsp`` -> ``etw`` -> ``inotify`` (Win32 2MB watchdog)
+    """
+    from collector.sensor_resolver import resolve_active_sensor
+
+    req_norm = (requested or "auto").strip().lower()
+    if req_norm not in ("auto", "inotify", "watchdog", "fanotify", "etw", "winfsp", "minifilter"):
+        logger.warning("[Sensor] Unknown sensor mode %r; defaulting to 'inotify'", requested)
+        return "inotify"
+
+    res = resolve_active_sensor(
+        requested=req_norm,
+        mount_path=mount_path,
+        winfsp_mount=winfsp_mount,
+        winfsp_backing_dir=winfsp_backing_dir,
+        minifilter_port=minifilter_port,
+        allow_fallback=allow_fallback,
+    )
+    if res.fallback_from:
+        logger.warning(
+            "[Sensor] %s requested but unavailable (%s); falling back to '%s'",
+            res.fallback_from,
+            res.reason,
+            res.sensor_mode,
+        )
+    else:
+        logger.info("[Sensor] Resolved sensor mode '%s' (%s)", res.sensor_mode, res.reason)
+    return res.sensor_mode
 
 
 class FanotifyMonitor:

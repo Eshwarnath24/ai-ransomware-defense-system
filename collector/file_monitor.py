@@ -27,12 +27,15 @@ Design decisions:
 """
 
 import logging
+import os
 import queue
+import sys
 import threading
 import time
 from pathlib import Path
-from typing import Dict, Any, List, Optional
+from typing import Dict, Any, List, Optional, Set, Tuple
 
+import psutil
 from watchdog.observers import Observer
 from watchdog.events import (
     FileSystemEventHandler,
@@ -43,6 +46,231 @@ from watchdog.events import (
 )
 
 logger = logging.getLogger(__name__)
+
+# Top-level OS directories exempted from whole-system monitoring (noise / self-deadlock / watch limits)
+_WIN_EXEMPT_ROOT_DIRS: Set[str] = {
+    "windows", "program files", "program files (x86)", "programdata",
+    "$recycle.bin", "system volume information", "recovery", "perflogs",
+    "config.msi", "msocache", "intel", "amd", "nvidia", "boot", "efi",
+    "onedrivetemp", "windows.old", "documents and settings",
+}
+_WIN_EXEMPT_USER_DIRS: Set[str] = {
+    "appdata", "application data", "local settings", "cookies",
+    "nethood", "printhood", "recent", "sendto", "templates",
+    "intelgraphicsprofiles", "ansel",
+}
+_LINUX_EXEMPT_ROOT_DIRS: Set[str] = {
+    "proc", "sys", "dev", "run", "boot", "lib", "lib64", "lib32", "libx32",
+    "usr", "bin", "sbin", "snap", "var", "tmp", "etc", "lost+found", "root", "cdrom",
+}
+_ALWAYS_EXEMPT_SUBSTRS: Tuple[str, ...] = (
+    "/.vault",
+    "/.restore_",
+    "/mitigation_vault/",
+    "/downloads/antigravity/",
+    "/.git/",
+    "/__pycache__/",
+    "/.pytest_cache/",
+    "/telemetry.db",
+    "/logs/stage1.log",
+)
+_OS_NOISE_SUBSTRS: Tuple[str, ...] = (
+    "/windows/",
+    "/program files/",
+    "/program files (x86)/",
+    "/programdata/",
+    "/$recycle.bin/",
+    "/system volume information/",
+    "/recovery/",
+    "/perflogs/",
+    "/appdata/",
+    "/proc/",
+    "/sys/",
+    "/dev/",
+    "/run/",
+    "/usr/",
+    "/var/",
+    "/boot/",
+    "/snap/",
+    "/lib/",
+    "/lib64/",
+    "/.cache/",
+    "/.local/",
+    "/.config/",
+    "/.antigravity/",
+    "/.gemini/",
+    "/.vscode/",
+    "/node_modules/",
+    "/.venv/",
+)
+_OS_NOISE_BASENAMES: Set[str] = {
+    "pagefile.sys", "hiberfil.sys", "swapfile.sys", "ntuser.dat",
+    "desktop.ini", "thumbs.db", "iconcache.db",
+}
+
+
+def is_exempt_os_path(path: str, exempt_os_paths: bool = True) -> bool:
+    """Return True if *path* is an internal defense artifact or exempt OS/runtime noise path."""
+    norm = path.lower().replace("\\", "/")
+    if norm.endswith("/mitigation_vault") or norm.endswith("/.vault"):
+        return True
+    if any(tok in norm for tok in _ALWAYS_EXEMPT_SUBSTRS):
+        return True
+    if not exempt_os_paths:
+        return False
+
+    base = os.path.basename(norm)
+    if base in _OS_NOISE_BASENAMES or base.endswith((".etl", ".evtx", ".blf", ".regtrans-ms", ".crdownload", ".part")):
+        return True
+    if base.startswith("ntuser.dat"):
+        return True
+    if any(tok in norm for tok in _OS_NOISE_SUBSTRS):
+        return True
+    return False
+
+
+def discover_system_watch_paths() -> Tuple[List[str], List[str]]:
+    """
+    Dynamically discover system-wide user & data paths for Windows or Linux
+    while exempting core OS/kernel/cache directories.
+
+    Returns
+    -------
+    (recursive_paths, shallow_paths)
+        ``recursive_paths`` are watched with ``recursive=True``;
+        ``shallow_paths`` (e.g., ``C:\\``, ``C:\\Users\\<user>``, ``/``, ``/home/<user>``)
+        are watched with ``recursive=False`` so direct file drops are captured
+        without walking exempt OS subtrees.
+    """
+    recursive_paths: List[str] = []
+    shallow_paths: List[str] = []
+    seen_rec: Set[str] = set()
+    seen_shal: Set[str] = set()
+
+    def _add_rec(p: Path) -> None:
+        try:
+            rp = str(p.resolve())
+        except OSError:
+            rp = str(p)
+        if p.is_dir() and rp not in seen_rec:
+            seen_rec.add(rp)
+            recursive_paths.append(rp)
+
+    def _add_shal(p: Path) -> None:
+        try:
+            rp = str(p.resolve())
+        except OSError:
+            rp = str(p)
+        if p.is_dir() and rp not in seen_shal:
+            seen_shal.add(rp)
+            shallow_paths.append(rp)
+
+    if sys.platform == "win32":
+        sys_drive = os.environ.get("SystemDrive", "C:").rstrip("\\/").lower()
+        drives: List[Path] = []
+        try:
+            for part in psutil.disk_partitions(all=False):
+                opts = (part.opts or "").lower()
+                if "cdrom" in opts or not part.mountpoint:
+                    continue
+                drives.append(Path(part.mountpoint))
+        except Exception:
+            pass
+        if not drives:
+            drives = [Path(f"{sys_drive.upper()}\\")]
+
+        for drive in drives:
+            drive_root_str = str(drive).rstrip("\\/").lower()
+            if drive_root_str == sys_drive:
+                _add_shal(drive)
+                try:
+                    for entry in os.scandir(drive):
+                        if not entry.is_dir(follow_symlinks=False):
+                            continue
+                        name_l = entry.name.lower()
+                        if name_l in _WIN_EXEMPT_ROOT_DIRS or name_l.startswith((".", "$")):
+                            continue
+                        if name_l == "users":
+                            users_dir = Path(entry.path)
+                            _add_shal(users_dir)
+                            try:
+                                for u_entry in os.scandir(users_dir):
+                                    if not u_entry.is_dir(follow_symlinks=False):
+                                        continue
+                                    uname_l = u_entry.name.lower()
+                                    if uname_l in ("all users", "default", "default user"):
+                                        continue
+                                    user_home = Path(u_entry.path)
+                                    _add_shal(user_home)
+                                    try:
+                                        for sub in os.scandir(user_home):
+                                            if not sub.is_dir(follow_symlinks=False):
+                                                continue
+                                            sub_l = sub.name.lower()
+                                            if sub_l in _WIN_EXEMPT_USER_DIRS or sub_l.startswith("."):
+                                                continue
+                                            _add_rec(Path(sub.path))
+                                    except (PermissionError, OSError):
+                                        pass
+                            except (PermissionError, OSError):
+                                pass
+                        else:
+                            _add_rec(Path(entry.path))
+                except (PermissionError, OSError):
+                    pass
+            else:
+                _add_rec(drive)
+    else:
+        root = Path("/")
+        _add_shal(root)
+        try:
+            for entry in os.scandir(root):
+                if not entry.is_dir(follow_symlinks=False):
+                    continue
+                name_l = entry.name.lower()
+                if name_l in _LINUX_EXEMPT_ROOT_DIRS or name_l.startswith("."):
+                    continue
+                if name_l == "home":
+                    home_root = Path(entry.path)
+                    _add_shal(home_root)
+                    try:
+                        for u_entry in os.scandir(home_root):
+                            if not u_entry.is_dir(follow_symlinks=False):
+                                continue
+                            user_home = Path(u_entry.path)
+                            _add_shal(user_home)
+                            try:
+                                for sub in os.scandir(user_home):
+                                    if not sub.is_dir(follow_symlinks=False):
+                                        continue
+                                    sub_l = sub.name.lower()
+                                    if sub_l.startswith(".") or sub_l in ("snap", "node_modules", "__pycache__", "appdata"):
+                                        continue
+                                    _add_rec(Path(sub.path))
+                            except (PermissionError, OSError):
+                                pass
+                    except (PermissionError, OSError):
+                        pass
+                else:
+                    _add_rec(Path(entry.path))
+        except (PermissionError, OSError):
+            pass
+
+        # Also include any non-exempt mounted volumes under /mnt or /media
+        try:
+            for part in psutil.disk_partitions(all=False):
+                mp = Path(part.mountpoint)
+                parts = mp.parts
+                if len(parts) >= 2 and parts[1].lower() not in _LINUX_EXEMPT_ROOT_DIRS and mp != root:
+                    if not any(str(mp).startswith(r + os.sep) or str(mp) == r for r in recursive_paths):
+                        _add_rec(mp)
+        except Exception:
+            pass
+
+    if not recursive_paths and not shallow_paths:
+        _add_rec(Path.home())
+
+    return recursive_paths, shallow_paths
 
 
 # ─── Timestamp Helper ─────────────────────────────────────────────────────────
@@ -74,15 +302,28 @@ class _RansomwareFileEventHandler(FileSystemEventHandler):
     event spam (e.g. 2-4 identical FILE_MODIFY events within 50ms for a single write).
     """
 
-    def __init__(self, event_queue: queue.Queue, dedup_window_ms: int = 50):
+    def __init__(
+        self,
+        event_queue: queue.Queue,
+        dedup_window_ms: int = 50,
+        exempt_os_paths: bool = False,
+        on_new_dir: Optional[Any] = None,
+    ):
         super().__init__()
         self._queue = event_queue
         self._dedup_window_ms = dedup_window_ms
+        self._exempt_os_paths = exempt_os_paths
+        self._on_new_dir = on_new_dir
         self._recent_events: Dict[tuple, int] = {}
         self._lock = threading.Lock()
         self._clean_counter = 0
 
     def on_created(self, event: FileCreatedEvent) -> None:
+        if event.is_directory and self._on_new_dir is not None:
+            try:
+                self._on_new_dir(event.src_path)
+            except Exception:
+                pass
         self._enqueue(event.src_path, "created", is_directory=event.is_directory)
 
     def on_modified(self, event: FileModifiedEvent) -> None:
@@ -92,6 +333,11 @@ class _RansomwareFileEventHandler(FileSystemEventHandler):
         self._enqueue(event.src_path, "deleted", is_directory=event.is_directory)
 
     def on_moved(self, event: FileMovedEvent) -> None:
+        if event.is_directory and self._on_new_dir is not None:
+            try:
+                self._on_new_dir(event.dest_path)
+            except Exception:
+                pass
         self._enqueue(event.src_path, "moved", dest_path=event.dest_path, is_directory=event.is_directory)
 
     def _enqueue(
@@ -108,19 +354,12 @@ class _RansomwareFileEventHandler(FileSystemEventHandler):
         now = _now_ms()
         if is_directory and operation == "modified":
             return
-        norm_path = file_path.lower().replace("\\", "/")
-        if (
-            "/.vault" in norm_path
-            or "/.restore_" in norm_path
-            or "/mitigation_vault/" in norm_path
-            or norm_path.endswith("/mitigation_vault")
-            or "/downloads/antigravity/" in norm_path
-        ):
+        if is_exempt_os_path(file_path, exempt_os_paths=self._exempt_os_paths):
             return
-        if dest_path:
-            dest_norm = dest_path.lower().replace("\\", "/")
-            if "/mitigation_vault/" in dest_norm or "/.restore_" in dest_norm:
-                return
+        if dest_path and is_exempt_os_path(dest_path, exempt_os_paths=self._exempt_os_paths):
+            return
+
+        norm_path = file_path.lower().replace("\\", "/")
         dedup_key = (norm_path, operation)
 
         with self._lock:
@@ -175,30 +414,106 @@ class FileMonitor:
         paths: List[str],
         recursive: bool = True,
         dedup_window_ms: int = 50,
+        shallow_paths: Optional[List[str]] = None,
+        exempt_os_paths: bool = False,
+        dynamic_subdir_watch: bool = False,
+        buffer_bytes: int = 2 * 1024 * 1024,
     ):
-        self._paths     = [str(Path(p).expanduser().resolve()) for p in paths]
+        self._paths = [str(Path(p).expanduser().resolve()) for p in paths]
+        self._shallow_paths = [
+            str(Path(p).expanduser().resolve()) for p in (shallow_paths or [])
+        ]
         self._recursive = recursive
         self._dedup_window_ms = dedup_window_ms
+        self._exempt_os_paths = exempt_os_paths
+        self._dynamic_subdir_watch = dynamic_subdir_watch
+        self._buffer_bytes = max(65536, int(buffer_bytes))
         self._observer: Optional[Observer] = None
         self._handler:  Optional[_RansomwareFileEventHandler] = None
+        self._watched_recursive: Set[str] = set()
+        self._watch_lock = threading.Lock()
+
+    def _on_new_directory(self, dir_path: str) -> None:
+        """Dynamically watch newly created non-exempt user directories."""
+        if not self._observer or not self._handler or not self._dynamic_subdir_watch:
+            return
+        try:
+            p = Path(dir_path).resolve()
+            if not p.is_dir() or is_exempt_os_path(str(p), exempt_os_paths=self._exempt_os_paths):
+                return
+            name_l = p.name.lower()
+            if (
+                name_l.startswith((".", "$"))
+                or name_l in _WIN_EXEMPT_ROOT_DIRS
+                or name_l in _WIN_EXEMPT_USER_DIRS
+                or name_l in _LINUX_EXEMPT_ROOT_DIRS
+            ):
+                return
+            rp = str(p)
+            with self._watch_lock:
+                # Skip if already watched or already under an existing recursive watch
+                if rp in self._watched_recursive or any(
+                    rp.startswith(existing.rstrip("\\/") + os.sep) for existing in self._watched_recursive
+                ):
+                    return
+                self._observer.schedule(self._handler, rp, recursive=True)
+                self._watched_recursive.add(rp)
+                logger.info("[FileMonitor] Dynamically attached recursive watch: %s", rp)
+        except Exception:
+            pass
 
     def start(self, event_queue: queue.Queue) -> None:
         """
         Register watchdog watches on all configured paths and start the observer.
         """
-        self._handler  = _RansomwareFileEventHandler(event_queue, dedup_window_ms=self._dedup_window_ms)
+        if sys.platform == "win32":
+            try:
+                from watchdog.observers import winapi as _wd_winapi  # type: ignore
+
+                target_buf = min(self._buffer_bytes, 4 * 1024 * 1024)
+                if getattr(_wd_winapi, "BUFFER_SIZE", 0) < target_buf:
+                    _wd_winapi.BUFFER_SIZE = target_buf
+                    logger.info(
+                        "[FileMonitor] Upgraded Win32 ReadDirectoryChangesW buffer to %d bytes",
+                        target_buf,
+                    )
+            except Exception as exc:
+                logger.debug("[FileMonitor] Could not adjust Win32 buffer size: %s", exc)
+
+        self._handler = _RansomwareFileEventHandler(
+            event_queue,
+            dedup_window_ms=self._dedup_window_ms,
+            exempt_os_paths=self._exempt_os_paths,
+            on_new_dir=self._on_new_directory if self._dynamic_subdir_watch else None,
+        )
         self._observer = Observer()
+        self._watched_recursive.clear()
 
         valid_paths: List[str] = []
         for path in self._paths:
             p = Path(path)
             try:
-                p.mkdir(parents=True, exist_ok=True)
+                if not p.exists():
+                    p.mkdir(parents=True, exist_ok=True)
                 self._observer.schedule(self._handler, str(p), recursive=self._recursive)
-                valid_paths.append(str(p))
+                rp = str(p)
+                if self._recursive:
+                    self._watched_recursive.add(rp)
+                valid_paths.append(rp)
                 logger.info(f"[FileMonitor] Watching path: {p} (recursive={self._recursive})")
             except Exception as exc:
                 logger.warning(f"[FileMonitor] Could not watch path {p}: {exc}")
+
+        for path in self._shallow_paths:
+            p = Path(path)
+            try:
+                if not p.is_dir():
+                    continue
+                self._observer.schedule(self._handler, str(p), recursive=False)
+                valid_paths.append(str(p))
+                logger.info(f"[FileMonitor] Watching parent path: {p} (recursive=False)")
+            except Exception as exc:
+                logger.warning(f"[FileMonitor] Could not watch parent path {p}: {exc}")
 
         if not valid_paths:
             raise RuntimeError(
@@ -223,7 +538,7 @@ class FileMonitor:
     @property
     def monitored_paths(self) -> List[str]:
         """Return the resolved list of paths being monitored."""
-        return list(self._paths)
+        return list(self._paths) + list(self._shallow_paths)
 
     def is_alive(self) -> bool:
         """Returns True if the observer thread is currently running."""
