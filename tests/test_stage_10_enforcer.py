@@ -814,6 +814,13 @@ class TestProcessTerminator:
         assert not result.success
         assert "protected" in result.error.lower()
 
+    def test_refuses_windows_system_pid_four(self):
+        term = ProcessTerminator(dry_run=True)
+        with patch("src.stage_10_enforcer.process_terminator.sys.platform", "win32"):
+            result = term.terminate(4, "test")
+        assert not result.success
+        assert "protected" in result.error.lower()
+
     def test_refuses_own_pid(self):
         term = ProcessTerminator(dry_run=True)
         result = term.terminate(os.getpid(), "test")
@@ -1715,4 +1722,94 @@ class TestUpstreamFixes:
         result = engine.execute()
         assert result.encrypted_count > 0
         sandbox.cleanup()
+
+
+class TestVaultMemoryOptimization:
+    """Tests for zero-copy baseline hardlinks, TTL/LRU eviction, and streaming rollback."""
+
+    def test_zero_copy_baseline_link_reuses_physical_storage(self, tmp_path):
+        vault = JournalVault(vault_dir=str(tmp_path / "vault"))
+        payload = os.urandom(8192)
+        fp = _make_file(tmp_path, "shared.bin", payload)
+
+        e0 = vault.snapshot_baseline(fp)
+        assert e0 is not None
+        bytes_after_baseline = vault.stats()["total_bytes"]
+        assert bytes_after_baseline == len(payload)
+
+        # Snapshot by PID 5001 of identical unmodified file should zero-copy link
+        e1 = vault.snapshot(fp, 5001)
+        assert e1 is not None
+        assert e1.sha256 == e0.sha256
+        assert vault.stats()["zero_copy_links"] >= 1
+        assert vault.stats()["total_bytes"] == bytes_after_baseline
+
+        # Purging PID 5001 must keep PID 0 baseline intact and valid
+        vault.purge(5001)
+        assert vault.read_blob(e0) == payload
+        assert vault.stats()["total_bytes"] == bytes_after_baseline
+
+    def test_evict_stale_reclaims_benign_pids_and_protects_flagged(self, tmp_path):
+        vault = JournalVault(vault_dir=str(tmp_path / "vault"))
+        fp1 = _make_file(tmp_path, "old_benign.bin", b"A" * 500)
+        fp2 = _make_file(tmp_path, "protected.bin", b"B" * 500)
+        fp3 = _make_file(tmp_path, "exited_benign.bin", b"C" * 500)
+
+        vault.snapshot(fp1, 101)
+        vault.snapshot(fp2, 202)
+        vault.snapshot(fp3, 303)
+
+        # Age timestamps back 120s for PIDs 101 & 202, and 15s for exited PID 303
+        vault._entries[101][vault._path_key(os.path.realpath(fp1))].ts -= 120.0
+        vault._entries[202][vault._path_key(os.path.realpath(fp2))].ts -= 120.0
+        vault._entries[303][vault._path_key(os.path.realpath(fp3))].ts -= 15.0
+
+        freed = vault.evict_stale(
+            max_age_sec=60.0,
+            protected_pids=[202],
+            is_pid_alive=lambda pid: pid != 303,
+            exited_grace_sec=10.0,
+        )
+        assert freed == 1000
+        assert len(vault.entries(pid=101)) == 0
+        assert len(vault.entries(pid=303)) == 0
+        assert len(vault.entries(pid=202)) == 1
+        assert vault.stats()["evicted_pids"] == 2
+
+    def test_lru_eviction_under_pressure_preserves_protected_pids(self, tmp_path):
+        vault = JournalVault(
+            vault_dir=str(tmp_path / "vault"),
+            max_vault_bytes=1200,
+            evict_under_pressure=True,
+        )
+        fp_a = _make_file(tmp_path, "a.bin", b"1" * 500)
+        fp_b = _make_file(tmp_path, "b.bin", b"2" * 500)
+        fp_c = _make_file(tmp_path, "c.bin", b"3" * 500)
+
+        vault.snapshot(fp_a, 1001)  # protected
+        vault.snapshot(fp_b, 1002)  # unprotected benign (older)
+        assert vault.stats()["total_bytes"] == 1000
+
+        # Adding 500 bytes exceeds 1200 -> should evict 1002, never 1001
+        ec = vault.snapshot(fp_c, 1003, protected_pids=[1001])
+        assert ec is not None
+        assert len(vault.entries(pid=1001)) == 1
+        assert len(vault.entries(pid=1002)) == 0
+        assert len(vault.entries(pid=1003)) == 1
+        assert vault.stats()["total_bytes"] <= 1200
+
+    def test_streaming_rollback_constant_ram_chunked(self, tmp_path):
+        vault = JournalVault(vault_dir=str(tmp_path / "vault"), block_size=1024)
+        original = os.urandom(300 * 1024)  # 300 chunks of 1 KB
+        fp = _make_file(tmp_path, "streamed.bin", original)
+        vault.snapshot(fp, 8080)
+
+        with open(fp, "wb") as f:
+            f.write(b"CORRUPTED_BY_RANSOMWARE")
+
+        engine = RollbackEngine(vault, dry_run=False, allowed_roots=[str(tmp_path)])
+        report = engine.rollback(8080)
+        assert report.zero_loss is True
+        assert report.results[0].bytes_restored == len(original)
+        assert Path(fp).read_bytes() == original
 

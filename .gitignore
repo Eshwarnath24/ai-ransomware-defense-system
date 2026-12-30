@@ -21,10 +21,66 @@ logs/
 
 # Environment & IDE settings
 .env
+.env.*
+!.env.example
 .venv/
 env/
 venv/
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# OS metadata & temp lock files
+.DS_Store
+Thumbs.db
+Desktop.ini
+~$*.docx
+~$*.xlsx
+~$*.pptx
+*.tmp
+*.bak
+
+# Python test / lint / packaging artifacts
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+*.egg-info/
+
 # Runtime test directories and local data
 monitored_test_dir/
+sandbox_env/
+mitigation_vault/
+ards_s12_*/
+ards_winfsp_backing/
+results/
+
+# Compiled native sensor binaries & build artifacts
+collector/fanotify_sensor
+collector/*.exe
+collector/*.lib
+collector/*.exp
+collector/*.ilk
+collector/*.o
+collector/*.so
+collector/build/
+collector/**/*.obj
+collector/**/*.pdb
+
+# Large / raw external datasets
 Dataset/RADAR-v0.0.1-beta/
 Dataset/goodware-logs.csv
+
+# LaTeX build artifacts (keeps .tex / .bib source files)
+*.aux
+*.bbl
+*.blg
+*.fdb_latexmk
+*.fls
+*.lof
+*.lot
+*.out
+*.synctex.gz
+*.toc

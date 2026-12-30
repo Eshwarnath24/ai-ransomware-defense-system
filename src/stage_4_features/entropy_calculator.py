@@ -24,12 +24,58 @@ This module is dependency-free (pure Python stdlib + math).
 import logging
 import math
 import os
+import sys
+import time
+from collections import Counter
 from typing import Optional, Tuple
 
 logger = logging.getLogger(__name__)
 
 # Buffer size for 4KB post-write sampling (per blueprint)
 BUFFER_SIZE: int = 4096
+
+# Hoist Win32 shared-read bindings once at import so every 4KB sample avoids
+# ctypes import/lookup overhead while still sharing READ|WRITE|DELETE locks.
+if sys.platform == "win32":
+    import ctypes
+    from ctypes import wintypes
+
+    _WIN_KERNEL32 = ctypes.windll.kernel32
+    _WIN_KERNEL32.CreateFileW.restype = wintypes.HANDLE
+    _WIN_GENERIC_READ = 0x80000000
+    _WIN_SHARE_ALL = 0x01 | 0x02 | 0x04  # READ | WRITE | DELETE
+    _WIN_OPEN_EXISTING = 3
+    _WIN_FILE_ATTRIBUTE_NORMAL = 0x80
+    _WIN_INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+else:
+    _WIN_KERNEL32 = None
+
+
+def _read_shared_bytes(path_str: str, max_bytes: int) -> bytes:
+    if _WIN_KERNEL32 is None:
+        with open(path_str, "rb") as fh:
+            return fh.read(max_bytes)
+
+    handle = _WIN_KERNEL32.CreateFileW(
+        path_str,
+        _WIN_GENERIC_READ,
+        _WIN_SHARE_ALL,
+        None,
+        _WIN_OPEN_EXISTING,
+        _WIN_FILE_ATTRIBUTE_NORMAL,
+        None,
+    )
+    if not handle or handle == _WIN_INVALID_HANDLE_VALUE:
+        raise OSError("CreateFileW shared read failed")
+    try:
+        buf = ctypes.create_string_buffer(max_bytes)
+        read_bytes = wintypes.DWORD(0)
+        ok = _WIN_KERNEL32.ReadFile(handle, buf, max_bytes, ctypes.byref(read_bytes), None)
+        if not ok:
+            raise OSError("ReadFile failed")
+        return buf.raw[: read_bytes.value]
+    finally:
+        _WIN_KERNEL32.CloseHandle(handle)
 
 
 def read_file_head(file_path: str, size: int = BUFFER_SIZE) -> Optional[bytes]:
@@ -56,19 +102,14 @@ def read_file_head(file_path: str, size: int = BUFFER_SIZE) -> Optional[bytes]:
     if clean_path.startswith("file:"):
         clean_path = clean_path[5:]
 
-    # On Windows, watchdog fires events before file content is fully
-    # flushed to disk by the writing process.  We retry up to 3 times
-    # with escalating delays to give the OS time to commit the write.
-    import time
     max_retries = 3
-    delays = [0.05, 0.10, 0.20]
+    delays = [0.01, 0.03, 0.06]
 
     for attempt in range(max_retries):
         try:
             if not os.path.isfile(clean_path):
                 return None
-            with open(clean_path, "rb") as fh:
-                data = fh.read(size)
+            data = _read_shared_bytes(clean_path, size)
             if data and len(data) > 0:
                 return data
             # File exists but empty — writer hasn't flushed yet
@@ -168,6 +209,47 @@ def byte_histogram_stats(data: bytes) -> Tuple[float, float]:
     kurtosis = (m4 / (variance ** 2)) - 3.0
 
     return variance, kurtosis
+
+
+def entropy_and_histogram_stats(data: bytes) -> Tuple[float, float, float]:
+    """
+    Compute Shannon entropy, 256-bin histogram variance, and excess kurtosis
+    in a single pass using stdlib ``Counter`` (no duplicate byte scan).
+
+    Returns ``(entropy_raw, variance, kurtosis)``.
+    """
+    if not data:
+        return 0.0, 0.0, 0.0
+
+    length = len(data)
+    counts = Counter(data)
+    inv_len = 1.0 / length
+    inv_256 = 1.0 / 256.0
+    mean = inv_len * inv_256 * length  # exact 1/256 for normalized distribution
+    entropy = 0.0
+    sum_sq = 0.0
+    sum_4 = 0.0
+    for c in counts.values():
+        p = c * inv_len
+        entropy -= p * math.log2(p)
+        diff = p - mean
+        d2 = diff * diff
+        sum_sq += d2
+        sum_4 += d2 * d2
+
+    zeros = 256 - len(counts)
+    if zeros > 0:
+        zm = mean * mean
+        sum_sq += zeros * zm
+        sum_4 += zeros * zm * zm
+
+    variance = sum_sq * inv_256
+    if variance < 1e-15:
+        return entropy, variance, 0.0
+
+    m4 = sum_4 * inv_256
+    kurtosis = (m4 / (variance * variance)) - 3.0
+    return entropy, variance, kurtosis
 
 
 def normalize_entropy(H: float) -> float:

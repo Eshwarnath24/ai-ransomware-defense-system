@@ -36,14 +36,16 @@ import ctypes
 import logging
 import os
 import queue
+import sys
 import threading
 import time
 from typing import Optional, Dict, Any, List, Tuple
 
 import psutil
 
-from collector.process_monitor import ProcessMonitor, ProcessRecord
 from collector.ecar_formatter import format_event, now_ms
+from collector.process_monitor import ProcessMonitor, ProcessRecord
+from collector.sensor_resolver import KERNEL_PID_SOURCES
 from collector.db_writer import DBWriter
 
 logger = logging.getLogger(__name__)
@@ -53,7 +55,9 @@ _STOP_SENTINEL = object()
 
 
 def get_foreground_pid() -> Optional[int]:
-    """Returns the PID of the process owning the currently active foreground window."""
+    """Returns the PID of the process owning the currently active foreground window (Windows only)."""
+    if sys.platform != "win32":
+        return None
     try:
         user32 = ctypes.windll.user32
         hwnd = user32.GetForegroundWindow()
@@ -67,9 +71,12 @@ def get_foreground_pid() -> Optional[int]:
 
 
 def normalize_path(p: str) -> str:
-    """Normalize Windows paths resolving 8.3 short paths and relative paths."""
+    """Normalize Windows and POSIX paths consistently."""
     if not p:
         return ""
+    if os.name != "nt" and len(p) >= 2 and p[1] == ":":
+        import ntpath
+        return ntpath.normpath(p).lower()
     try:
         return os.path.realpath(os.path.normpath(p)).lower()
     except Exception:
@@ -170,7 +177,27 @@ class QueueJoiner:
         is_directory = raw.get("is_directory", False)
 
         # ── PID Resolution ───────────────────────────────────────────────────
-        record = self._resolve_pid(file_path, is_directory=is_directory)
+        kernel_pid = raw.get("pid")
+        pid_source = str(raw.get("pid_source") or "").lower()
+        if (
+            kernel_pid is not None
+            and isinstance(kernel_pid, int)
+            and kernel_pid > 0
+            and pid_source in KERNEL_PID_SOURCES
+        ):
+            if sys.platform == "win32" and kernel_pid <= 4 and pid_source == "etw":
+                return None
+            record = self._resolve_kernel_pid(kernel_pid)
+            raw_ppid = raw.get("parent_pid")
+            if (
+                record is not None
+                and isinstance(raw_ppid, int)
+                and raw_ppid > 0
+                and getattr(record, "ppid", -1) <= 0
+            ):
+                record.ppid = raw_ppid
+        else:
+            record = self._resolve_pid(file_path, is_directory=is_directory)
 
         if record:
             self.total_joined += 1
@@ -212,6 +239,49 @@ class QueueJoiner:
 
         return ecar
 
+    def _resolve_kernel_pid(self, kernel_pid: int) -> Optional[ProcessRecord]:
+        """
+        Fast-path direct process lookup when kernel telemetry (fanotify)
+        already supplies the exact originating PID.
+        """
+        if self._pm is not None:
+            rec = self._pm.get_process_by_pid(kernel_pid)
+            if rec is not None:
+                return rec
+        try:
+            proc = psutil.Process(kernel_pid)
+            exe = proc.exe() or proc.name() or "UNKNOWN"
+            ppid = proc.ppid()
+            parent_exe = "UNKNOWN"
+            try:
+                if ppid > 0:
+                    pproc = psutil.Process(ppid)
+                    parent_exe = pproc.exe() or pproc.name() or "UNKNOWN"
+            except Exception:
+                pass
+            return ProcessRecord(
+                pid=kernel_pid,
+                name=proc.name() or "UNKNOWN",
+                exe=exe,
+                ppid=ppid,
+                create_time=proc.create_time(),
+                cmdline=proc.cmdline() or [],
+                sha256="KERNEL_ATTRIBUTED",
+                alive=True,
+                parent_exe=parent_exe,
+            )
+        except Exception:
+            return ProcessRecord(
+                pid=kernel_pid,
+                name="UNKNOWN",
+                exe="UNKNOWN",
+                ppid=-1,
+                create_time=time.time(),
+                cmdline=[],
+                sha256="UNKNOWN",
+                alive=False,
+            )
+
     def _resolve_pid(self, file_path: str, is_directory: bool = False) -> Optional[ProcessRecord]:
         """
         2-Pass Multi-Signal Process Attribution Engine:
@@ -224,10 +294,12 @@ class QueueJoiner:
         if not hasattr(self, '_path_cache'):
             self._path_cache = {}
 
-        # ── Tier 0: 5-Second Path Cache ─────────────────────────────────────
+        # ── Tier 0: Short Burst Path Cache (0.25s) ──────────────────────────
+        # Short TTL prevents misattributing a subsequent attacker write to an
+        # earlier benign process that previously touched the same file.
         if target_norm in self._path_cache:
             cached_record, cached_time = self._path_cache[target_norm]
-            if (now - cached_time) < 5.0:
+            if (now - cached_time) < 0.25:
                 return cached_record
 
         record, reason = self._fast_multi_signal_resolve(file_path, target_norm, is_directory=is_directory)
@@ -261,46 +333,72 @@ class QueueJoiner:
         is_dir_op = is_directory or ("new folder" in target_norm) or (not os.path.splitext(target_norm)[1])
 
         BACKGROUND_HELPERS = (
-            'antigravity ide.exe', 'antigravity.exe', 'language_server_windows_x64.exe', 'code.exe',
-            'onedrive.exe', 'brave.exe', 'chrome.exe', 'msedge.exe', 'msedgewebview2.exe'
+            'antigravity ide.exe', 'antigravity.exe', 'agy.exe', 'language_server_windows_x64.exe', 'code.exe',
+            'onedrive.exe', 'brave.exe', 'chrome.exe', 'msedge.exe', 'msedgewebview2.exe',
+            'antigravity', 'language_server_linux_x64', 'code', 'chrome', 'brave', 'firefox',
         )
-        SHELLS = ('powershell.exe', 'cmd.exe', 'pwsh.exe', 'bash.exe', 'windowsterminal.exe', 'wt.exe')
+        SHELLS = (
+            'powershell.exe', 'cmd.exe', 'pwsh.exe', 'bash.exe', 'windowsterminal.exe', 'wt.exe',
+            'bash', 'sh', 'zsh', 'fish', 'dash', 'gnome-terminal-server', 'konsole', 'xfce4-terminal',
+        )
         SKIP_PREFIXES = (
-            'svchost', 'csrss', 'smss', 'services', 'lsass', 'system', 'conhost',
-            'fontdrvhost', 'searchhost', 'taskhostw', 'backgroundtaskhost',
-            'runtimebroker', 'sihost', 'dllhost', 'smartscreen', 'compattelrunner'
+            'svchost', 'csrss', 'smss', 'services', 'lsass', 'lsaiso', 'system',
+            'registry', 'memcompression', 'vmmem', 'wininit', 'winlogon', 'dwm',
+            'conhost', 'fontdrvhost', 'searchhost', 'searchindexer', 'searchprotocolhost',
+            'taskhostw', 'backgroundtaskhost', 'runtimebroker', 'sihost', 'dllhost',
+            'smartscreen', 'compattelrunner'
         )
 
         candidates: List[Tuple[float, ProcessRecord, List[str]]] = []
 
         # ── PASS 1: Fast metadata scoring ───────────────────────────────────
-        all_records = self._pm.all_recent_records() if hasattr(self._pm, 'all_recent_records') else self._pm.all_alive()
+        if self._pm is None:
+            all_records = []
+        elif hasattr(self._pm, 'all_recent_records'):
+            all_records = self._pm.all_recent_records()
+        else:
+            all_records = self._pm.all_alive()
 
-        # Live scan fallback for newly spawned processes (< 5s age) not yet in registry
+        # Live scan fallback for newly spawned processes (< 5s age) not yet in registry,
+        # rate-limited to every 0.5s so fallback mode doesn't stall on 300+ OS processes per event.
         known_pids = {r.pid for r in all_records}
-        live_recent_records = []
-        try:
-            for p in psutil.process_iter(['pid', 'name', 'exe', 'cmdline', 'create_time', 'ppid']):
-                try:
-                    pid = p.info['pid']
-                    if pid <= 4 or pid == my_pid or pid in known_pids:
-                        continue
-                    c_time = p.info.get('create_time', 0)
-                    if (now - c_time) < 5.0:
-                        name = p.info.get('name') or "UNKNOWN"
-                        exe  = p.info.get('exe') or ""
-                        cmd  = p.info.get('cmdline') or []
-                        ppid = p.info.get('ppid', -1)
-                        rec  = ProcessRecord(
-                            pid=pid, name=name, exe=exe, ppid=ppid,
-                            create_time=c_time, cmdline=cmd, sha256="PENDING",
-                            alive=True
-                        )
-                        live_recent_records.append(rec)
-                except Exception:
-                    pass
-        except Exception:
-            pass
+        cached_live = getattr(self, "_live_scan_cache", None)
+        if cached_live is not None and (now - cached_live[0]) < 0.5:
+            live_recent_records = [r for r in cached_live[1] if r.pid not in known_pids]
+        else:
+            live_recent_records = []
+            try:
+                for p in psutil.process_iter(['pid', 'name', 'create_time']):
+                    try:
+                        pid = p.info['pid']
+                        if pid <= 4 or pid == my_pid or pid in known_pids:
+                            continue
+                        c_time = p.info.get('create_time') or 0.0
+                        if (now - c_time) < 5.0:
+                            name = p.info.get('name') or "UNKNOWN"
+                            try:
+                                exe = p.exe() or ""
+                            except Exception:
+                                exe = ""
+                            try:
+                                cmd = p.cmdline() or []
+                            except Exception:
+                                cmd = []
+                            try:
+                                ppid = p.ppid()
+                            except Exception:
+                                ppid = -1
+                            rec = ProcessRecord(
+                                pid=pid, name=name, exe=exe, ppid=ppid,
+                                create_time=c_time, cmdline=cmd, sha256="PENDING",
+                                alive=True
+                            )
+                            live_recent_records.append(rec)
+                    except Exception:
+                        pass
+            except Exception:
+                pass
+            self._live_scan_cache = (now, list(live_recent_records))
 
         combined_records = list(all_records) + live_recent_records
 
@@ -317,18 +415,26 @@ class QueueJoiner:
                 score = 0.0
                 reasons = []
 
-                # Signal A: Active I/O Write Delta
-                if rec.dw_bytes > 0 or rec.dw_count > 0:
+                # Signal A: Active I/O Write Delta (require real written bytes, not 0-byte stdio syscalls)
+                if rec.dw_bytes > 0:
                     score += min(80.0, 50.0 + (rec.dw_bytes / 1024.0))
                     reasons.append(f"IO_WRITE_DELTA({rec.dw_bytes}b)")
 
                 # Signal B: Command Line Argument Match
                 cmdline = [c.strip(' "\'').lower() for c in (rec.cmdline or [])]
                 for arg in cmdline:
+                    if not arg:
+                        continue
                     arg_norm = normalize_path(arg)
                     if arg_norm == target_norm:
                         score += 90.0
                         reasons.append("CMDLINE_EXACT")
+                        break
+                    elif ("/" in arg or "\\" in arg) and len(arg_norm) > 3 and (
+                        target_dir == arg_norm or target_dir.startswith(arg_norm + os.sep)
+                    ):
+                        score += 65.0
+                        reasons.append("CMDLINE_DIR_MATCH")
                         break
                     elif target_base in arg and len(arg) > 3:
                         score += 50.0
@@ -341,8 +447,8 @@ class QueueJoiner:
                     score += max(20.0, 80.0 - (age * 4.0))
                     reasons.append(f"RECENT_SPAWN({age:.1f}s)")
 
-                # Signal D: Working Directory Match (if process is alive)
-                if rec.alive:
+                # Signal D: Working Directory Match (only check active/recent candidates to avoid 300-process Win32 stalls)
+                if rec.alive and (score > 0 or rec.dw_bytes > 0 or age < 15.0 or (fg_pid and pid == fg_pid)):
                     try:
                         proc = psutil.Process(pid)
                         cwd = normalize_path(proc.cwd())
@@ -374,13 +480,17 @@ class QueueJoiner:
 
                 # Signal H: Background IDE & Sync Deprioritization
                 if name in BACKGROUND_HELPERS:
-                    if any(user_dir in target_norm for user_dir in ('downloads', 'desktop', 'documents')):
+                    if any(user_dir in target_norm for user_dir in ('downloads', 'desktop', 'documents', 'ards_s12_')):
                         if "CMDLINE_EXACT" not in reasons:
                             score -= 120.0
                             reasons.append("BACKGROUND_APP_PENALTY")
 
                 if score > 0:
-                    candidates.append((score, rec, reasons))
+                    if not rec.alive:
+                        score -= 70.0
+                        reasons.append("EXITED_PENALTY")
+                    if score > 0:
+                        candidates.append((score, rec, reasons))
 
             except Exception:
                 continue

@@ -3,10 +3,11 @@ src/stage_9_containment/process_freezer.py
 =============================================
 Stage 9 — Process Suspension Manager
 
-Simulates kernel-level process suspension via ``NtSuspendProcess``
-(Windows) or ``SIGSTOP`` (Linux).  By default operates in **dry-run
-mode** for safety — all state transitions are tracked and latency is
-measured, but no actual OS calls are made.
+Simulates or enforces kernel-level process suspension via
+``NtSuspendProcess`` / ``NtResumeProcess`` (Windows, via ``ctypes``)
+or ``SIGSTOP`` / ``SIGCONT`` (POSIX).  By default ``ProcessFreezer``
+operates in **dry-run mode** for safety — all state transitions are
+tracked and latency is measured, but no OS calls are made.
 
 Containment State Machine (per PID):
     ACTIVE ──[freeze()]──► FROZEN ──[release()]──► RELEASED
@@ -16,11 +17,12 @@ Containment State Machine (per PID):
 
 Safety:
     Real enforcement (``dry_run=False``) is gated behind an explicit
-    opt-in.  Even in real mode, only ``SIGSTOP``/``SIGCONT`` are used
-    (never ``SIGKILL``), preserving the process for Stage 10 rollback
-    analysis.
+    opt-in.  Even in real mode, only suspend/resume calls are issued
+    (never ``SIGKILL`` / ``TerminateProcess``), preserving the process
+    for Stage 10 rollback analysis.
 """
 
+import ctypes
 import logging
 import os
 import signal
@@ -110,9 +112,8 @@ class ProcessFreezer:
         Suspend a process.
 
         In dry-run mode, only the internal state is updated.
-        In real mode, sends ``SIGSTOP`` (Unix) or logs a simulated
-        ``NtSuspendProcess`` (Windows, as actual API requires ctypes
-        and debug privileges).
+        In real mode, sends ``SIGSTOP`` (POSIX) or invokes
+        ``NtSuspendProcess`` via ``ctypes`` (Windows).
 
         Parameters
         ----------
@@ -284,48 +285,88 @@ class ProcessFreezer:
     # ── OS-level helpers (only used when dry_run=False) ───────────────
 
     @staticmethod
-    def _os_freeze(pid: int) -> tuple:
-        """Send SIGSTOP (Unix) or simulate NtSuspendProcess (Windows)."""
-        if sys.platform == "win32":
-            # On Windows, NtSuspendProcess requires ctypes + SeDebugPrivilege.
-            # For safety, we log instead of calling the real API.
-            logger.warning(
-                "[Freezer] Real NtSuspendProcess for PID=%d is not "
-                "implemented; treating as simulated.",
-                pid,
-            )
-            return True, ""
-        else:
-            try:
-                os.kill(pid, signal.SIGSTOP)
-                return True, ""
-            except ProcessLookupError:
-                return False, f"PID {pid} does not exist"
-            except PermissionError:
-                return False, f"Permission denied for PID {pid}"
-            except Exception as exc:
-                return False, str(exc)
+    def _guard_pid(pid: int, verb: str) -> Optional[str]:
+        """Validate PID safety invariants shared across freeze and release."""
+        min_sys_pid = 4 if sys.platform == "win32" else 1
+        if pid <= min_sys_pid:
+            return f"Refused: pid={pid} is a protected system process"
+        if pid == os.getpid():
+            return f"Refused: cannot {verb} own process"
+        if pid == os.getppid():
+            return f"Refused: cannot {verb} parent process"
+        return None
 
     @staticmethod
-    def _os_release(pid: int) -> tuple:
-        """Send SIGCONT (Unix) or simulate NtResumeProcess (Windows)."""
-        if sys.platform == "win32":
-            logger.warning(
-                "[Freezer] Real NtResumeProcess for PID=%d is not "
-                "implemented; treating as simulated.",
-                pid,
-            )
-            return True, ""
-        else:
-            try:
-                os.kill(pid, signal.SIGCONT)
-                return True, ""
-            except ProcessLookupError:
-                return False, f"PID {pid} does not exist"
-            except PermissionError:
+    def _win32_suspend_resume(pid: int, suspend: bool) -> tuple:
+        """Invoke Windows kernel ``NtSuspendProcess`` / ``NtResumeProcess`` via ctypes."""
+        from ctypes import wintypes
+
+        PROCESS_SUSPEND_RESUME = 0x0800
+        ERROR_ACCESS_DENIED = 5
+        ERROR_INVALID_PARAMETER = 87
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+
+        handle = kernel32.OpenProcess(PROCESS_SUSPEND_RESUME, False, int(pid))
+        if not handle:
+            err = ctypes.get_last_error()
+            if err == ERROR_ACCESS_DENIED:
                 return False, f"Permission denied for PID {pid}"
-            except Exception as exc:
-                return False, str(exc)
+            if err == ERROR_INVALID_PARAMETER:
+                return False, f"PID {pid} does not exist"
+            return False, f"OpenProcess failed for PID {pid} (winerr={err})"
+
+        try:
+            ntdll = ctypes.WinDLL("ntdll")
+            api = ntdll.NtSuspendProcess if suspend else ntdll.NtResumeProcess
+            api.argtypes = [wintypes.HANDLE]
+            api.restype = ctypes.c_long
+            status = api(handle)
+            if status == 0:
+                return True, ""
+            op_name = "NtSuspendProcess" if suspend else "NtResumeProcess"
+            return False, f"{op_name} failed for PID {pid} (NTSTATUS=0x{status & 0xFFFFFFFF:08X})"
+        except Exception as exc:
+            return False, str(exc)
+        finally:
+            kernel32.CloseHandle(handle)
+
+    @staticmethod
+    def _posix_signal(pid: int, sig: int) -> tuple:
+        """Send POSIX ``SIGSTOP`` or ``SIGCONT`` to *pid*."""
+        try:
+            os.kill(pid, sig)
+            return True, ""
+        except ProcessLookupError:
+            return False, f"PID {pid} does not exist"
+        except PermissionError:
+            return False, f"Permission denied for PID {pid}"
+        except Exception as exc:
+            return False, str(exc)
+
+    @classmethod
+    def _os_freeze(cls, pid: int) -> tuple:
+        """Send SIGSTOP (Unix) or NtSuspendProcess (Windows)."""
+        err = cls._guard_pid(pid, "freeze")
+        if err:
+            return False, err
+        if sys.platform == "win32":
+            return cls._win32_suspend_resume(pid, suspend=True)
+        return cls._posix_signal(pid, signal.SIGSTOP)
+
+    @classmethod
+    def _os_release(cls, pid: int) -> tuple:
+        """Send SIGCONT (Unix) or NtResumeProcess (Windows)."""
+        err = cls._guard_pid(pid, "release")
+        if err:
+            return False, err
+        if sys.platform == "win32":
+            return cls._win32_suspend_resume(pid, suspend=False)
+        return cls._posix_signal(pid, signal.SIGCONT)
 
     def __repr__(self) -> str:
         with self._lock:

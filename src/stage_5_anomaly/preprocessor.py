@@ -126,10 +126,11 @@ class DataPreprocessor:
         df_events: pd.DataFrame,
         is_ransomware: bool = False,
         max_records: int = 5000,
+        legacy_synthetic_override: bool = False,
     ) -> List[Dict[str, Any]]:
         """
         Stream Sysmon event rows through DBRG and FeatureExtractor to compute
-        Stage 4 behavioral feature vectors.
+        Stage 4 behavioral feature vectors without synthetic label leakage.
         """
         dbrg = DBRGManager()
         extractor = FeatureExtractor(dbrg_manager=dbrg)
@@ -146,14 +147,12 @@ class DataPreprocessor:
             file_path = str(row.get("file.path", "-"))
             file_name = str(row.get("file.name", "-"))
             proc_path = str(row.get("process.executable", "process.exe"))
-            
-            # For goodware: multiple distinct normal processes (svchost, explorer, notepad, etc.)
-            # For ransomware: single aggressive process encrypting everything
+
             raw_pid = _safe_int(row.get("process.parent.pid"), None)
-            if is_ransomware:
+            if legacy_synthetic_override and is_ransomware:
                 parent_pid = 9999
             else:
-                parent_pid = raw_pid if raw_pid else (1000 + (hash(proc_path) % 50))
+                parent_pid = raw_pid if raw_pid else (1000 + (abs(hash(proc_path)) % 50))
 
             if code in (11, 2):
                 op = "FILE_CREATE" if code == 11 else "FILE_MODIFY"
@@ -167,14 +166,28 @@ class DataPreprocessor:
             target = file_path if file_path != "-" else (file_name if file_name != "-" else proc_path)
             raw_ent = _calc_string_entropy(target)
 
-            if is_ransomware:
-                # High entropy encrypted payload and burst inter-arrival
-                raw_ent_bits = 7.2 + (raw_ent * 0.8)
-                event_time_sec = base_time + (count * 0.01)
+            if legacy_synthetic_override:
+                if is_ransomware:
+                    raw_ent_bits = 7.2 + (raw_ent * 0.8)
+                    event_time_sec = base_time + (count * 0.01)
+                else:
+                    raw_ent_bits = min(5.2, raw_ent * 6.5)
+                    event_time_sec = base_time + (count * 0.4)
             else:
-                # Normal plaintext, configs, documents
-                raw_ent_bits = min(5.2, raw_ent * 6.5)
-                event_time_sec = base_time + (count * 0.4)
+                # Label-invariant extraction: parse Sysmon timestamp or neutral step;
+                # use recorded entropy column if present else neutral string entropy scaling.
+                raw_ts = row.get("@timestamp") or row.get("UtcTime")
+                event_time_sec = base_time + (count * 0.05)
+                if raw_ts is not None:
+                    try:
+                        cleaned_ts = str(raw_ts).replace(" @ ", " ")
+                        parsed = pd.to_datetime(cleaned_ts, errors="coerce")
+                        if pd.notna(parsed):
+                            event_time_sec = float(parsed.timestamp()) + (count * 0.001)
+                    except Exception:
+                        pass
+                rec_ent = row.get("entropy")
+                raw_ent_bits = float(rec_ent) if rec_ent is not None else min(7.99, raw_ent * 1.4)
 
             ecar = {
                 "actorID": f"pid:{parent_pid}",
@@ -274,12 +287,63 @@ class DataPreprocessor:
         X_train_goodware = X_train_all[goodware_mask]
 
         self._scaler = MinMaxScaler(feature_range=(0.0, 1.0))
-        self._scaler.fit(X_train_all)
+        # Fit strictly on benign baseline training samples to avoid leaking
+        # attack distribution bounds into unsupervised scaling.
+        self._scaler.fit(X_train_goodware)
 
         X_train_scaled = self._scaler.transform(X_train_goodware)
         X_test_scaled = self._scaler.transform(X_test)
 
         return X_train_scaled, X_test_scaled, y_test, self._scaler
+
+    @staticmethod
+    def extract_features_from_ecar_streams(
+        streams: List[Dict[str, Any]],
+    ) -> pd.DataFrame:
+        """
+        Convert raw captured Stage 1 eCAR event streams through real Stage 3
+        DBRG + Stage 4 FeatureExtractor without synthetic label overrides.
+
+        Each stream item is ``{"events": [...], "label": 0|1, "family": str}``.
+        """
+        from src.stage_3_dbrg.dbrg_manager import DBRGManager
+        from src.stage_4_features.feature_extractor import FeatureExtractor
+
+        rows: List[Dict[str, Any]] = []
+        for stream in streams:
+            label = int(stream.get("label", 0))
+            family = str(stream.get("family", "benign" if label == 0 else "attack"))
+            events = stream.get("events", [])
+            dbrg = DBRGManager()
+            extractor = FeatureExtractor(dbrg_manager=dbrg)
+            for ev in events:
+                dbrg.process_event(ev)
+                fv = extractor.extract_features(ev)
+                if fv is None:
+                    continue
+                row = {col: float(fv.get(col, 0.0)) for col in FEATURE_COLUMNS}
+                row["label"] = label
+                row["family"] = family
+                rows.append(row)
+        return pd.DataFrame(rows)
+
+    def build_from_ecar_streams(
+        self,
+        streams: List[Dict[str, Any]],
+        cache_out: Optional[str] = None,
+    ) -> pd.DataFrame:
+        """Build an unconditioned empirical training DataFrame from live eCAR logs."""
+        df_out = self.extract_features_from_ecar_streams(streams)
+        if df_out.empty:
+            raise ValueError("No feature rows extracted from provided eCAR streams.")
+        if cache_out:
+            os.makedirs(os.path.dirname(os.path.abspath(cache_out)), exist_ok=True)
+            df_out.to_csv(cache_out, index=False)
+            self.cache_path = cache_out
+        self.n_samples = len(df_out)
+        self.n_goodware = int((df_out["label"] == 0).sum())
+        self.n_ransomware = int((df_out["label"] == 1).sum())
+        return df_out
 
     def save_transformers(self, model_dir: str = "models") -> None:
         """Save fitted scaler and column metadata."""

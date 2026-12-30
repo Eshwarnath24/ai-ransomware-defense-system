@@ -1,39 +1,48 @@
 {
-  "timestamp": "2026-09-30T22:10:58",
-  "training_time_sec": 0.4664785861968994,
+  "timestamp": "2026-12-23T21:03:25",
+  "sklearn_version": "1.8.0",
+  "training_time_sec": 0.46845579147338867,
   "hyperparameters": {
     "isolation_forest": {
       "n_estimators": 200,
-      "contamination": 0.01,
-      "max_features": 0.8
+      "contamination": 0.05,
+      "max_features": 1.0
     },
     "one_class_svm": {
       "kernel": "rbf",
-      "nu": 0.01,
-      "gamma": "0.1"
+      "nu": 0.05,
+      "gamma": "scale"
     }
+  },
+  "calibration": {
+    "if_offset": 0.05795696587173154,
+    "if_scale": 10.371439769452719,
+    "svm_offset": 0.30024512779214674,
+    "svm_scale": 2.66256359333014,
+    "if_raw_p95": -9.054443392969569e-17,
+    "svm_raw_p95": 9.149865580582173e-05
   },
   "evaluation_metrics": {
     "isolation_forest": {
-      "accuracy": 0.553072625698324,
-      "precision": 0.9026548672566371,
-      "recall": 0.12577065351418001,
-      "f1": 0.22077922077922077,
-      "auc_roc": 0.8635773736128237
+      "accuracy": 0.9303482587064676,
+      "precision": 0.8867924528301887,
+      "recall": 0.9791666666666666,
+      "f1": 0.9306930693069307,
+      "auc_roc": 0.9938492063492064
     },
     "one_class_svm": {
-      "accuracy": 0.9857231533209186,
-      "precision": 0.993734335839599,
-      "recall": 0.9778051787916153,
-      "f1": 0.9857054070851461,
-      "auc_roc": 0.9869297163995068
+      "accuracy": 0.9353233830845771,
+      "precision": 0.8807339449541285,
+      "recall": 1.0,
+      "f1": 0.9365853658536586,
+      "auc_roc": 0.9996031746031745
     },
     "fused_dac_ocf": {
-      "accuracy": 0.9671011793916822,
-      "precision": 0.9386574074074074,
-      "recall": 1.0,
-      "f1": 0.9683582089552238,
-      "auc_roc": 0.9898612823674475,
+      "accuracy": 0.9850746268656716,
+      "precision": 0.9894736842105263,
+      "recall": 0.9791666666666666,
+      "f1": 0.9842931937172775,
+      "auc_roc": 0.9988095238095238,
       "fusion_weights": {
         "isolation_forest": 0.6,
         "one_class_svm": 0.4
@@ -41,41 +50,41 @@
     },
     "confusion_matrix": [
       [
-        747,
-        53
+        104,
+        1
       ],
       [
-        0,
-        811
+        2,
+        94
       ]
     ],
     "classification_report": {
       "Goodware": {
-        "precision": 1.0,
-        "recall": 0.93375,
-        "f1-score": 0.9657401422107305,
-        "support": 800.0
+        "precision": 0.9811320754716981,
+        "recall": 0.9904761904761905,
+        "f1-score": 0.985781990521327,
+        "support": 105.0
       },
       "Ransomware": {
-        "precision": 0.9386574074074074,
-        "recall": 1.0,
-        "f1-score": 0.9683582089552238,
-        "support": 811.0
+        "precision": 0.9894736842105263,
+        "recall": 0.9791666666666666,
+        "f1-score": 0.9842931937172775,
+        "support": 96.0
       },
-      "accuracy": 0.9671011793916822,
+      "accuracy": 0.9850746268656716,
       "macro avg": {
-        "precision": 0.9693287037037037,
-        "recall": 0.9668749999999999,
-        "f1-score": 0.9670491755829771,
-        "support": 1611.0
+        "precision": 0.9853028798411122,
+        "recall": 0.9848214285714285,
+        "f1-score": 0.9850375921193022,
+        "support": 201.0
       },
       "weighted avg": {
-        "precision": 0.969119278341035,
-        "recall": 0.9671011793916822,
-        "f1-score": 0.9670581137375983,
-        "support": 1611.0
+        "precision": 0.9851161274066608,
+        "recall": 0.9850746268656716,
+        "f1-score": 0.9850709233910347,
+        "support": 201.0
       }
     },
-    "training_time_sec": 0.4664785861968994
+    "training_time_sec": 0.46845579147338867
   }
 }

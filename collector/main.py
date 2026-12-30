@@ -43,8 +43,9 @@ _PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(_PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(_PROJECT_ROOT))
 
-from collector.file_monitor    import FileMonitor
-from collector.process_monitor import ProcessMonitor
+from collector.file_monitor     import FileMonitor
+from collector.fanotify_monitor import FanotifyMonitor, resolve_sensor_mode
+from collector.process_monitor  import ProcessMonitor
 from collector.queue_joiner    import QueueJoiner
 from collector.db_writer       import DBWriter
 
@@ -168,8 +169,8 @@ def _is_admin() -> bool:
 
 # ─── Main ──────────────────────────────────────────────────────────────────────
 
-def main() -> None:
-    # ── Argument parsing ─────────────────────────────────────────────────────
+def build_arg_parser() -> argparse.ArgumentParser:
+    """Build Stage 1 CLI argument parser."""
     parser = argparse.ArgumentParser(
         description="AI Ransomware Defense — Stage 1: Telemetry Collection"
     )
@@ -179,11 +180,32 @@ def main() -> None:
         help="Path to config.yaml (default: project root)",
     )
     parser.add_argument(
+        "--sensor",
+        choices=["auto", "inotify", "watchdog", "fanotify", "etw", "winfsp", "minifilter"],
+        default=None,
+        help="Stage 1 filesystem sensor backend (default from config.yaml)",
+    )
+    parser.add_argument(
+        "--mount",
+        default=None,
+        help="Mount path for fanotify / WinFsp sensor (default from config.yaml)",
+    )
+    parser.add_argument(
+        "--backing",
+        default=None,
+        help="Backing NTFS directory for WinFsp passthrough proxy (default from config.yaml)",
+    )
+    parser.add_argument(
         "--verbose", "-v",
         action="store_true",
         help="Enable DEBUG logging",
     )
-    args = parser.parse_args()
+    return parser
+
+
+def main() -> None:
+    # ── Argument parsing ─────────────────────────────────────────────────────
+    args = build_arg_parser().parse_args()
 
     # ── Load config ──────────────────────────────────────────────────────────
     cfg = _load_config(args.config)
@@ -229,11 +251,49 @@ def main() -> None:
         skip_system_pids  = cfg["process_monitor"]["skip_system_pids"],
     )
 
-    file_monitor = FileMonitor(
-        paths           = cfg["monitor"]["paths"],
-        recursive       = cfg["monitor"]["recursive"],
-        dedup_window_ms = cfg["monitor"].get("dedup_window_ms", 50),
+    mon_cfg = cfg["monitor"]
+    raw_sensor = args.sensor or mon_cfg.get("sensor", "auto")
+    winfsp_mount = args.mount if (args.sensor == "winfsp" and args.mount) else mon_cfg.get("winfsp_mount", "")
+    winfsp_backing = args.backing or mon_cfg.get("winfsp_backing_dir", "")
+    mount_path = args.mount or mon_cfg.get("fanotify_mount", "/mnt/user_home")
+
+    sensor_mode = resolve_sensor_mode(
+        raw_sensor,
+        mount_path=mount_path,
+        winfsp_mount=winfsp_mount or None,
+        winfsp_backing_dir=winfsp_backing or None,
+        allow_fallback=(args.sensor is None),
     )
+    vault_dir = cfg.get("stage_10", {}).get("vault_dir", "mitigation_vault")
+    if sensor_mode == "fanotify":
+        file_monitor = FanotifyMonitor(
+            mount_path=mount_path,
+            sync_perm=mon_cfg.get("fanotify_sync_perm", True),
+            vault_dir=vault_dir,
+        )
+    elif sensor_mode == "winfsp":
+        from collector.winfsp_monitor import WinFspMonitor
+
+        file_monitor = WinFspMonitor(
+            mount_path=winfsp_mount,
+            backing_dir=winfsp_backing,
+            sync_perm=mon_cfg.get("winfsp_sync_perm", True),
+        )
+    elif sensor_mode == "etw":
+        from collector.etw_monitor import ETWMonitor
+
+        file_monitor = ETWMonitor(
+            session_name=mon_cfg.get("etw_session_name", "ARDS_ETW_FileMonitor"),
+            exempt_prefixes=[str(_PROJECT_ROOT / vault_dir)],
+            coalesce_ms=int(mon_cfg.get("etw_coalesce_ms", 0)),
+        )
+    else:
+        file_monitor = FileMonitor(
+            paths=mon_cfg["paths"],
+            recursive=mon_cfg["recursive"],
+            dedup_window_ms=mon_cfg.get("dedup_window_ms", 50),
+            buffer_bytes=int(mon_cfg.get("fallback_buffer_bytes", 2 * 1024 * 1024)),
+        )
 
     queue_joiner = QueueJoiner(
         raw_queue        = raw_queue,

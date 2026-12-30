@@ -227,6 +227,12 @@ class ProcessMonitor:
         with self._lock:
             return list(self._registry.keys())
 
+    def forget_pid(self, pid: int) -> None:
+        """Immediately remove *pid* from active registry and exited cache (e.g. post-SIGKILL)."""
+        with self._lock:
+            self._registry.pop(pid, None)
+            self._exited_cache.pop(pid, None)
+
     # ──────────────────────────────────────────────────────────────────────────
     # Internal
     # ──────────────────────────────────────────────────────────────────────────

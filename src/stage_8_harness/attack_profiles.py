@@ -30,6 +30,9 @@ class AttackProfile:
         "bc1qxy2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh\n"
         "Contact: restore_files@onionmail.org\n"
     )
+    partial_block_bytes: int = 0   # >0 enables striped partial-file encryption
+    partial_stride_bytes: int = 0  # stride between encrypted blocks when partial
+    multi_hop_depth: int = 1       # >1 spawns P0 -> P1 -> ... child worker chain
 
     def __post_init__(self) -> None:
         if self.interval_ms < 0:
@@ -38,6 +41,10 @@ class AttackProfile:
             raise ValueError("batch_size must be >= 1")
         if not self.rename_ext.startswith("."):
             raise ValueError("rename_ext must start with '.'")
+        if self.partial_block_bytes < 0 or self.partial_stride_bytes < 0:
+            raise ValueError("partial encryption sizes must be >= 0")
+        if self.multi_hop_depth < 1:
+            raise ValueError("multi_hop_depth must be >= 1")
 
 
 # ── Preset Profiles ──────────────────────────────────────────────────
@@ -68,6 +75,26 @@ BLACKCAT_STEALTH = AttackProfile(
     drop_ransom_note=False,
 )
 
+INTERMITTENT_PARTIAL = AttackProfile(
+    name="Intermittent-Partial",
+    interval_ms=180,
+    batch_size=1,
+    rename_ext=".pcr",
+    drop_ransom_note=False,
+    partial_block_bytes=1024,
+    partial_stride_bytes=4096,
+)
+
+MULTIHOP_PROCTREE = AttackProfile(
+    name="MultiHop-ProcTree",
+    interval_ms=80,
+    batch_size=1,
+    rename_ext=".mhop",
+    drop_ransom_note=True,
+    note_filename="RESTORE_TREE.txt",
+    multi_hop_depth=3,
+)
+
 
 def get_profile(name: str) -> AttackProfile:
     """Look up a profile by name (case-insensitive)."""
@@ -75,6 +102,10 @@ def get_profile(name: str) -> AttackProfile:
         "lockbit": LOCKBIT_AGGRESSIVE,
         "wannacry": WANNACRY_BURST,
         "blackcat": BLACKCAT_STEALTH,
+        "intermittent": INTERMITTENT_PARTIAL,
+        "partial": INTERMITTENT_PARTIAL,
+        "multihop": MULTIHOP_PROCTREE,
+        "proctree": MULTIHOP_PROCTREE,
     }
     key = name.lower().split("-")[0].split("_")[0]
     if key not in _PROFILES:

@@ -43,6 +43,16 @@ class RarityEngine:
             "cmd.exe": ["conhost.exe", "ping.exe", "python.exe", "py.exe", "node.exe", "git.exe", "powershell.exe", "pwsh.exe"],
             "powershell.exe": ["conhost.exe", "python.exe", "py.exe", "node.exe", "git.exe", "cmd.exe", "pwsh.exe"],
             "pwsh.exe": ["conhost.exe", "python.exe", "py.exe", "node.exe", "git.exe", "cmd.exe"],
+            # Linux / POSIX standard parent-child transitions (archivers/packers intentionally excluded)
+            "systemd": ["bash", "sh", "zsh", "gnome-terminal-server", "code", "antigravity", "python3", "uvicorn"],
+            "init": ["bash", "sh", "zsh", "python3"],
+            "gnome-terminal-server": ["bash", "sh", "zsh", "fish", "python3", "node", "git"],
+            "bash": ["sh", "python", "python3", "node", "git", "uvicorn", "npm", "pytest"],
+            "sh": ["bash", "python", "python3", "node", "git"],
+            "zsh": ["bash", "sh", "python", "python3", "node", "git", "uvicorn", "npm"],
+            "code": ["bash", "sh", "zsh", "python", "python3", "node", "git"],
+            "antigravity": ["bash", "sh", "zsh", "python", "python3", "node", "git"],
+            "uvicorn": ["python", "python3"],
         }
         
         # Highly suspicious parent-child relationships (High S_rel Score - LotL attacks)
@@ -51,16 +61,19 @@ class RarityEngine:
             "excel.exe": ["cmd.exe", "powershell.exe", "wscript.exe", "cscript.exe", "mshta.exe"],
             "powershell.exe": ["vssadmin.exe", "bitsadmin.exe", "certutil.exe"],
             "cmd.exe": ["vssadmin.exe", "wbadmin.exe", "bcdedit.exe"],
+            "soffice.bin": ["bash", "sh", "python", "python3", "curl", "wget"],
+            "libreoffice": ["bash", "sh", "python", "python3", "curl", "wget"],
         }
 
         # Dynamic frequency map: parent -> {child: count}
         self.transition_counts = defaultdict(lambda: defaultdict(int))
 
     def _extract_filename(self, file_path: str) -> str:
-        """Extracts just the executable name (e.g., 'powershell.exe')."""
+        """Extracts just the executable name (e.g., 'powershell.exe'), handling Windows and POSIX paths."""
         if not file_path or file_path == "UNKNOWN":
             return "UNKNOWN"
-        return os.path.basename(file_path).lower()
+        name = file_path.replace("\\", "/").rstrip("/").split("/")[-1].lower()
+        return name or "UNKNOWN"
 
     def calculate_s_rel(self, parent_exe_path: str, child_exe_path: str) -> float:
         """
